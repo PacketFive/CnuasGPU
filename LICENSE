@@ -1,0 +1,26 @@
+CnuasGPU Licensing
+===============
+
+CnuasGPU is composed of independently-licensed parts. Each source file carries an
+SPDX-License-Identifier tag that is authoritative; the summary below is for
+convenience only.
+
+* driver/ — Linux kernel module.
+  SPDX-License-Identifier: GPL-2.0-or-later
+
+* lib/libcnuasdev/, lib/libcnuasrt/, lib/test/, tools/cnuassmi/, driver/test/ —
+  Userspace components.
+  SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+
+* qemu/ — git submodule pointing to PacketFive/qemu. QEMU itself is licensed
+  under GPL-2.0-or-later; see qemu/COPYING and qemu/LICENSE for full terms.
+
+* docs/ — Project documentation.
+  SPDX-License-Identifier: CC-BY-4.0
+
+The full text of GPL-2.0-or-later, MIT, and CC-BY-4.0 is reproduced in
+LICENSES/ once you choose to vendor those files; until then, consult the
+respective project pages:
+  - https://www.gnu.org/licenses/gpl-2.0.html
+  - https://opensource.org/license/mit
+  - https://creativecommons.org/licenses/by/4.0/legalcode

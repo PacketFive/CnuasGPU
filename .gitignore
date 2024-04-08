@@ -1,0 +1,31 @@
+# Build artefacts
+*.o
+*.so
+*.so.*
+*.a
+*.ko
+*.mod
+*.mod.c
+*.mod.o
+*.cmd
+*.symvers
+*.order
+.module-common.o
+.tmp_versions/
+
+# Test binaries
+lib/test/cnuasrt_smoke
+lib/test/multi_gpu_smoke
+lib/test/compute_smoke
+lib/test/sgemm_smoke
+lib/test/compute_backend_smoke
+lib/test/compute_so_smoke
+driver/test/cnuasgpu_link_test
+driver/test/cnuasgpu_link_recv
+tools/cnuassmi/cnuassmi
+
+# Editor / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
