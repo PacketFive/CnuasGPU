@@ -248,3 +248,136 @@ static int cnuasgpu_memcpy(struct cnuasgpu_device *hd, void __user *arg)
 	return 0;
 }
 
+static long cnuasgpu_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+{
+	struct cnuasgpu_fctx *fctx = filp->private_data;
+	struct cnuasgpu_device *hd = fctx->hd;
+	void __user *p = (void __user *)arg;
+
+	switch (cmd) {
+	case CNUASGPU_IOC_INFO:
+		return cnuasgpu_get_info(hd, p);
+	case CNUASGPU_IOC_ALLOC:
+		return cnuasgpu_alloc(fctx, p);
+	case CNUASGPU_IOC_FREE:
+		return cnuasgpu_free(fctx, p);
+	case CNUASGPU_IOC_MEMCPY:
+		return cnuasgpu_memcpy(hd, p);
+	case CNUASGPU_IOC_LINK_STATUS:
+		return cnuasgpu_link_status(hd, p);
+	case CNUASGPU_IOC_LINK_SEND:
+		return cnuasgpu_link_send(hd, p);
+	case CNUASGPU_IOC_LINK_RECV:
+		return cnuasgpu_link_recv(hd, p);
+	default:
+		return -ENOTTY;
+	}
+}
+
+static int cnuasgpu_mmap(struct file *filp, struct vm_area_struct *vma)
+{
+	struct cnuasgpu_fctx *fctx = filp->private_data;
+	struct cnuasgpu_device *hd = fctx->hd;
+	unsigned long size = vma->vm_end - vma->vm_start;
+	unsigned long offset = vma->vm_pgoff << PAGE_SHIFT;
+
+	if (offset + size > hd->bar1_size)
+		return -EINVAL;
+
+	vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
+
+	return io_remap_pfn_range(vma, vma->vm_start,
+				  (hd->bar1_phys + offset) >> PAGE_SHIFT,
+				  size, vma->vm_page_prot);
+}
+
+static const struct file_operations cnuasgpu_fops = {
+	.owner = THIS_MODULE,
+	.open = cnuasgpu_open,
+	.release = cnuasgpu_release,
+	.unlocked_ioctl = cnuasgpu_ioctl,
+	.mmap = cnuasgpu_mmap,
+};
+
+static ssize_t gpu_id_show(struct device *dev, struct device_attribute *attr,
+			   char *buf)
+{
+	struct cnuasgpu_device *hd = dev_get_drvdata(dev);
+	return sprintf(buf, "%u\n", cnuasgpu_read(hd, CNUASGPU_REG_GPU_ID));
+}
+static DEVICE_ATTR_RO(gpu_id);
+
+static ssize_t sm_count_show(struct device *dev, struct device_attribute *attr,
+			     char *buf)
+{
+	struct cnuasgpu_device *hd = dev_get_drvdata(dev);
+	return sprintf(buf, "%u\n", cnuasgpu_read(hd, CNUASGPU_REG_SM_COUNT));
+}
+static DEVICE_ATTR_RO(sm_count);
+
+static ssize_t devmem_size_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct cnuasgpu_device *hd = dev_get_drvdata(dev);
+	return sprintf(buf, "%llu\n", hd->bar1_size);
+}
+static DEVICE_ATTR_RO(devmem_size);
+
+static ssize_t devmem_used_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct cnuasgpu_device *hd = dev_get_drvdata(dev);
+	return sprintf(buf, "%llu\n", hd->used_bytes);
+}
+static DEVICE_ATTR_RO(devmem_used);
+
+static ssize_t link_up_show(struct device *dev,
+			    struct device_attribute *attr, char *buf)
+{
+	struct cnuasgpu_device *hd = dev_get_drvdata(dev);
+	u32 v = cnuasgpu_read(hd, CNUASGPU_REG_LINK_STATUS);
+	return sprintf(buf, "%u\n", !!(v & CNUASGPU_LINK_STATUS_UP));
+}
+static DEVICE_ATTR_RO(link_up);
+
+static ssize_t link_rx_ready_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	struct cnuasgpu_device *hd = dev_get_drvdata(dev);
+	u32 v = cnuasgpu_read(hd, CNUASGPU_REG_LINK_STATUS);
+	return sprintf(buf, "%u\n", !!(v & CNUASGPU_LINK_STATUS_RX_READY));
+}
+static DEVICE_ATTR_RO(link_rx_ready);
+
+static struct attribute *cnuasgpu_attrs[] = {
+	&dev_attr_gpu_id.attr,
+	&dev_attr_sm_count.attr,
+	&dev_attr_devmem_size.attr,
+	&dev_attr_devmem_used.attr,
+	&dev_attr_link_up.attr,
+	&dev_attr_link_rx_ready.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(cnuasgpu);
+
+static irqreturn_t cnuasgpu_irq(int irq, void *data)
+{
+	struct cnuasgpu_device *hd = data;
+	u32 status = cnuasgpu_read(hd, CNUASGPU_REG_IRQ_STATUS);
+
+	if (!status)
+		return IRQ_NONE;
+
+	if (status & CNUASGPU_IRQ_LINK_TX_DONE) {
+		atomic_set(&hd->link_tx_done, 1);
+		wake_up_interruptible(&hd->link_tx_wq);
+	}
+	if (status & CNUASGPU_IRQ_LINK_RX_AVAIL) {
+		atomic_set(&hd->link_rx_avail, 1);
+		wake_up_interruptible(&hd->link_rx_wq);
+	}
+
+	cnuasgpu_write(hd, CNUASGPU_REG_IRQ_STATUS, status);
+	return IRQ_HANDLED;
+}
+
