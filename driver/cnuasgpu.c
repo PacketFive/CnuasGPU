@@ -381,3 +381,147 @@ static irqreturn_t cnuasgpu_irq(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
+static int cnuasgpu_link_status(struct cnuasgpu_device *hd, void __user *arg)
+{
+	struct cnuasgpu_link_status st = {0};
+	u32 v = cnuasgpu_read(hd, CNUASGPU_REG_LINK_STATUS);
+	st.link_up  = !!(v & CNUASGPU_LINK_STATUS_UP);
+	st.rx_ready = !!(v & CNUASGPU_LINK_STATUS_RX_READY);
+	if (copy_to_user(arg, &st, sizeof(st)))
+		return -EFAULT;
+	return 0;
+}
+
+static int cnuasgpu_link_send(struct cnuasgpu_device *hd, void __user *arg)
+{
+	struct cnuasgpu_link_xfer req;
+	void *tmp;
+	u64 off;
+	u32 v;
+	int rc = 0;
+
+	if (copy_from_user(&req, arg, sizeof(req)))
+		return -EFAULT;
+	if (req.size == 0 || req.size > CNUASGPU_LINK_TX_STAGING_BYTES)
+		return -EINVAL;
+
+	v = cnuasgpu_read(hd, CNUASGPU_REG_LINK_STATUS);
+	if (!(v & CNUASGPU_LINK_STATUS_UP))
+		return -ENOTCONN;
+
+	tmp = kmalloc(req.size, GFP_KERNEL);
+	if (!tmp)
+		return -ENOMEM;
+	if (copy_from_user(tmp, (void __user *)(uintptr_t)req.user_ptr,
+	                   req.size)) {
+		rc = -EFAULT;
+		goto out_free;
+	}
+
+	mutex_lock(&hd->link_tx_lock);
+	off = hd->link_tx_staging_off;
+	memcpy_toio(hd->bar1 + off, tmp, req.size);
+
+	atomic_set(&hd->link_tx_done, 0);
+	cnuasgpu_write(hd, CNUASGPU_REG_LINK_TX_OFFSET_LO, lower_32_bits(off));
+	cnuasgpu_write(hd, CNUASGPU_REG_LINK_TX_OFFSET_HI, upper_32_bits(off));
+	cnuasgpu_write(hd, CNUASGPU_REG_LINK_TX_LEN, req.size);
+
+	/* Unmask, enable in mask, then doorbell. */
+	cnuasgpu_write(hd, CNUASGPU_REG_IRQ_MASK,
+	            CNUASGPU_IRQ_LINK_TX_DONE | CNUASGPU_IRQ_LINK_RX_AVAIL);
+	cnuasgpu_write(hd, CNUASGPU_REG_LINK_TX_DOORBELL, 1);
+
+	if (!wait_event_interruptible_timeout(hd->link_tx_wq,
+	                                      atomic_read(&hd->link_tx_done),
+	                                      msecs_to_jiffies(1000))) {
+		rc = -ETIMEDOUT;
+	}
+	mutex_unlock(&hd->link_tx_lock);
+
+out_free:
+	kfree(tmp);
+	return rc;
+}
+
+static int cnuasgpu_link_recv(struct cnuasgpu_device *hd, void __user *arg)
+{
+	struct cnuasgpu_link_xfer req;
+	void *tmp;
+	u64 off;
+	u32 len;
+	int rc = 0;
+	long timeo;
+
+	if (copy_from_user(&req, arg, sizeof(req)))
+		return -EFAULT;
+	if (req.size == 0 || req.size > CNUASGPU_LINK_RX_STAGING_BYTES)
+		return -EINVAL;
+
+	mutex_lock(&hd->link_rx_lock);
+
+	off = hd->link_rx_staging_off;
+	cnuasgpu_write(hd, CNUASGPU_REG_LINK_RX_OFFSET_LO, lower_32_bits(off));
+	cnuasgpu_write(hd, CNUASGPU_REG_LINK_RX_OFFSET_HI, upper_32_bits(off));
+	cnuasgpu_write(hd, CNUASGPU_REG_LINK_RX_BUF_SIZE, req.size);
+	cnuasgpu_write(hd, CNUASGPU_REG_IRQ_MASK,
+	            CNUASGPU_IRQ_LINK_TX_DONE | CNUASGPU_IRQ_LINK_RX_AVAIL);
+
+	if (req.timeout_ms == 0) {
+		if (!atomic_read(&hd->link_rx_avail) &&
+		    !(cnuasgpu_read(hd, CNUASGPU_REG_LINK_STATUS) &
+		      CNUASGPU_LINK_STATUS_RX_READY)) {
+			rc = -EAGAIN;
+			goto out;
+		}
+	} else {
+		timeo = (req.timeout_ms == ~0u) ?
+		         MAX_SCHEDULE_TIMEOUT :
+		         msecs_to_jiffies(req.timeout_ms);
+		if (req.timeout_ms == ~0u) {
+			rc = wait_event_interruptible(hd->link_rx_wq,
+			        atomic_read(&hd->link_rx_avail));
+			if (rc)
+				goto out;
+		} else if (!wait_event_interruptible_timeout(
+		             hd->link_rx_wq,
+		             atomic_read(&hd->link_rx_avail), timeo)) {
+			rc = -ETIMEDOUT;
+			goto out;
+		}
+	}
+
+	len = cnuasgpu_read(hd, CNUASGPU_REG_LINK_RX_LEN);
+	if (len == 0) {
+		rc = -EAGAIN;
+		goto out;
+	}
+	if (len > req.size) {
+		rc = -EMSGSIZE;
+		goto consume;
+	}
+
+	tmp = kmalloc(len, GFP_KERNEL);
+	if (!tmp) {
+		rc = -ENOMEM;
+		goto consume;
+	}
+	memcpy_fromio(tmp, hd->bar1 + off, len);
+	if (copy_to_user((void __user *)(uintptr_t)req.user_ptr, tmp, len))
+		rc = -EFAULT;
+	kfree(tmp);
+
+	if (!rc) {
+		req.size = len;
+		if (copy_to_user(arg, &req, sizeof(req)))
+			rc = -EFAULT;
+	}
+
+consume:
+	atomic_set(&hd->link_rx_avail, 0);
+	cnuasgpu_write(hd, CNUASGPU_REG_LINK_RX_CONSUME, 1);
+out:
+	mutex_unlock(&hd->link_rx_lock);
+	return rc;
+}
+
