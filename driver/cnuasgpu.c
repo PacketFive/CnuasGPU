@@ -525,3 +525,198 @@ out:
 	return rc;
 }
 
+static int cnuasgpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+{
+	struct cnuasgpu_device *hd;
+	int rc;
+	int minor;
+
+	hd = devm_kzalloc(&pdev->dev, sizeof(*hd), GFP_KERNEL);
+	if (!hd)
+		return -ENOMEM;
+
+	hd->pdev = pdev;
+	mutex_init(&hd->alloc_lock);
+	mutex_init(&hd->link_tx_lock);
+	mutex_init(&hd->link_rx_lock);
+	init_waitqueue_head(&hd->link_tx_wq);
+	init_waitqueue_head(&hd->link_rx_wq);
+	atomic_set(&hd->link_tx_done, 0);
+	atomic_set(&hd->link_rx_avail, 0);
+	INIT_LIST_HEAD(&hd->allocs);
+
+	rc = pcim_enable_device(pdev);
+	if (rc)
+		return rc;
+
+	pci_set_master(pdev);
+
+	rc = pci_request_regions(pdev, CNUASGPU_DRV_NAME);
+	if (rc)
+		return rc;
+
+	hd->bar0 = pci_iomap(pdev, 0, 0);
+	if (!hd->bar0) {
+		rc = -EIO;
+		goto err_release;
+	}
+
+	hd->bar1_phys = pci_resource_start(pdev, 1);
+	hd->bar1_size = pci_resource_len(pdev, 1);
+	hd->bar1 = pci_iomap(pdev, 1, 0);
+	if (!hd->bar1) {
+		rc = -EIO;
+		goto err_unmap_bar0;
+	}
+
+	if (hd->bar1_size < CNUASGPU_LINK_STAGING_BYTES) {
+		rc = -ENOMEM;
+		goto err_unmap_bar1;
+	}
+	hd->link_rx_staging_off = hd->bar1_size - CNUASGPU_LINK_RX_STAGING_BYTES;
+	hd->link_tx_staging_off = hd->link_rx_staging_off -
+				  CNUASGPU_LINK_TX_STAGING_BYTES;
+	/*
+	 * Reserve the staging window so user allocations cannot overlap
+	 * by ensuring next_offset/used_bytes account for it. We treat
+	 * the staging area as already-used.
+	 */
+	hd->next_offset = 0;
+	hd->used_bytes = 0;
+	hd->bar1_size -= CNUASGPU_LINK_STAGING_BYTES;
+
+	rc = pci_alloc_irq_vectors(pdev, 1, 1, PCI_IRQ_MSI | PCI_IRQ_INTX);
+	if (rc < 0)
+		goto err_unmap_bar1;
+
+	hd->irq = pci_irq_vector(pdev, 0);
+	rc = request_irq(hd->irq, cnuasgpu_irq, 0, CNUASGPU_DRV_NAME, hd);
+	if (rc)
+		goto err_free_vec;
+
+	minor = ida_alloc_max(&cnuasgpu_minor_ida, CNUASGPU_MAX_DEVICES - 1,
+			      GFP_KERNEL);
+	if (minor < 0) {
+		rc = minor;
+		goto err_free_irq;
+	}
+	hd->minor = minor;
+
+	cdev_init(&hd->cdev, &cnuasgpu_fops);
+	hd->cdev.owner = THIS_MODULE;
+	rc = cdev_add(&hd->cdev, MKDEV(MAJOR(cnuasgpu_devt), minor), 1);
+	if (rc)
+		goto err_free_minor;
+
+	hd->dev = device_create_with_groups(cnuasgpu_class, &pdev->dev,
+					    MKDEV(MAJOR(cnuasgpu_devt), minor),
+					    hd, cnuasgpu_groups,
+					    "cnuasgpu%d", minor);
+	if (IS_ERR(hd->dev)) {
+		rc = PTR_ERR(hd->dev);
+		goto err_cdev_del;
+	}
+
+	pci_set_drvdata(pdev, hd);
+
+	dev_info(&pdev->dev,
+		 "CnuasGPU %d: gpu_id=%u sm=%u lanes=%u devmem=%llu MiB\n",
+		 minor, cnuasgpu_read(hd, CNUASGPU_REG_GPU_ID),
+		 cnuasgpu_read(hd, CNUASGPU_REG_SM_COUNT),
+		 cnuasgpu_read(hd, CNUASGPU_REG_LANES_PER_SM),
+		 hd->bar1_size >> 20);
+
+	return 0;
+
+err_cdev_del:
+	cdev_del(&hd->cdev);
+err_free_minor:
+	ida_free(&cnuasgpu_minor_ida, minor);
+err_free_irq:
+	free_irq(hd->irq, hd);
+err_free_vec:
+	pci_free_irq_vectors(pdev);
+err_unmap_bar1:
+	pci_iounmap(pdev, hd->bar1);
+err_unmap_bar0:
+	pci_iounmap(pdev, hd->bar0);
+err_release:
+	pci_release_regions(pdev);
+	return rc;
+}
+
+static void cnuasgpu_remove(struct pci_dev *pdev)
+{
+	struct cnuasgpu_device *hd = pci_get_drvdata(pdev);
+	struct cnuasgpu_alloc_node *node, *tmp;
+
+	device_destroy(cnuasgpu_class, MKDEV(MAJOR(cnuasgpu_devt), hd->minor));
+	cdev_del(&hd->cdev);
+	ida_free(&cnuasgpu_minor_ida, hd->minor);
+	free_irq(hd->irq, hd);
+	pci_free_irq_vectors(pdev);
+	pci_iounmap(pdev, hd->bar1);
+	pci_iounmap(pdev, hd->bar0);
+	pci_release_regions(pdev);
+
+	list_for_each_entry_safe(node, tmp, &hd->allocs, node) {
+		list_del(&node->node);
+		kfree(node);
+	}
+}
+
+static struct pci_driver cnuasgpu_pci_driver = {
+	.name = CNUASGPU_DRV_NAME,
+	.id_table = cnuasgpu_pci_ids,
+	.probe = cnuasgpu_probe,
+	.remove = cnuasgpu_remove,
+};
+
+static char *cnuasgpu_devnode(const struct device *dev, umode_t *mode)
+{
+	if (mode)
+		*mode = 0666;
+	return NULL;
+}
+
+static int __init cnuasgpu_init(void)
+{
+	int rc;
+
+	rc = alloc_chrdev_region(&cnuasgpu_devt, 0, CNUASGPU_MAX_DEVICES,
+				 CNUASGPU_DRV_NAME);
+	if (rc)
+		return rc;
+
+	cnuasgpu_class = class_create(CNUASGPU_DRV_NAME);
+	if (IS_ERR(cnuasgpu_class)) {
+		rc = PTR_ERR(cnuasgpu_class);
+		goto err_chrdev;
+	}
+	cnuasgpu_class->devnode = cnuasgpu_devnode;
+
+	rc = pci_register_driver(&cnuasgpu_pci_driver);
+	if (rc)
+		goto err_class;
+
+	pr_info("cnuasgpu: module loaded\n");
+	return 0;
+
+err_class:
+	class_destroy(cnuasgpu_class);
+err_chrdev:
+	unregister_chrdev_region(cnuasgpu_devt, CNUASGPU_MAX_DEVICES);
+	return rc;
+}
+
+static void __exit cnuasgpu_exit(void)
+{
+	pci_unregister_driver(&cnuasgpu_pci_driver);
+	class_destroy(cnuasgpu_class);
+	unregister_chrdev_region(cnuasgpu_devt, CNUASGPU_MAX_DEVICES);
+	ida_destroy(&cnuasgpu_minor_ida);
+	pr_info("cnuasgpu: module unloaded\n");
+}
+
+module_init(cnuasgpu_init);
+module_exit(cnuasgpu_exit);
