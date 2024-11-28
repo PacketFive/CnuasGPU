@@ -1,0 +1,93 @@
+.TH CNUASSMI 1 "2024" "Cnuas VDC 0.1.0" "Cnuas System Management"
+.SH NAME
+cnuassmi \- Cnuas System Management Interface
+.SH SYNOPSIS
+.B cnuassmi
+.RI [ OPTIONS ]
+.SH DESCRIPTION
+.B cnuassmi
+prints information about CnuasGPU devices visible to the local
+kernel. It is the Cnuas equivalent of
+.BR nvidia-smi (1):
+default output is a human-readable table, while
+.B \-\-query\-gpu
+combined with
+.B \-\-format
+yields machine-parseable output suitable for scripts.
+.SH OPTIONS
+.TP
+.B \-L, \-\-list\-gpus
+Print a one-line summary of each device and exit.
+.TP
+.BI \-\-query\-gpu= FIELDS
+Print a comma-separated list of fields per device. Implies
+.BR \-\-format=csv .
+.TP
+.BI \-\-format= FMT
+Output format for
+.BR \-\-query\-gpu :
+.BR csv ,
+.B csv,noheader
+or
+.BR json .
+.TP
+.BI \-l " N" ", " \-\-loop= N
+Refresh every
+.I N
+seconds until interrupted.
+.TP
+.B \-\-version
+Print version and exit.
+.TP
+.B \-h, \-\-help
+Show built-in help.
+.SH FIELDS
+The following fields are understood by
+.BR \-\-query\-gpu :
+.B index ,
+.B name ,
+.B gpu_id ,
+.B sm_count ,
+.B lanes_per_sm ,
+.B tensor_size ,
+.B memory.total ,
+.B memory.used ,
+.B memory.free ,
+.B fw_version ,
+.BR revision .
+Memory values are reported in MiB.
+.SH EXAMPLES
+.PP
+Default human-readable table:
+.PP
+.nf
+$ cnuassmi
+.fi
+.PP
+Memory usage in CSV form, one row per GPU, no header:
+.PP
+.nf
+$ cnuassmi --query-gpu=index,memory.used,memory.total --format=csv,noheader
+.fi
+.PP
+Watch mode, refresh every two seconds:
+.PP
+.nf
+$ cnuassmi -l 2
+.fi
+.SH FILES
+.TP
+.I /dev/cnuasgpu0 ... /dev/cnuasgpu7
+CnuasGPU character devices.
+.TP
+.I /sys/class/cnuasgpu/cnuasgpuN/
+Sysfs attributes published by the kernel driver:
+.BR gpu_id ,
+.BR sm_count ,
+.BR devmem_size ,
+.BR devmem_used .
+.SH SEE ALSO
+.BR nvidia-smi (1),
+.BR libcnuasrt (3)
+.SH AUTHORS
+Cnuas VDC project.
