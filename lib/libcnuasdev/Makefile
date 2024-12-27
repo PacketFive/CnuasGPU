@@ -13,7 +13,7 @@ PREFIX  ?= /usr/local
 LIBDIR  ?= $(PREFIX)/lib
 INCDIR  ?= $(PREFIX)/include/cnuas
 
-SRCS := cnuasdev.c
+SRCS := cnuasdev.c cnuasdev_link.c cnuaslink_frame.c
 OBJS := $(SRCS:.c=.o)
 
 all: $(SO_REAL) $(SO_NAME) $(SO_LINK)
@@ -35,7 +35,7 @@ install: all
 	install -m 0644 $(SO_REAL) $(DESTDIR)$(LIBDIR)/
 	ln -sf $(SO_REAL) $(DESTDIR)$(LIBDIR)/$(SO_NAME)
 	ln -sf $(SO_NAME) $(DESTDIR)$(LIBDIR)/$(SO_LINK)
-	install -m 0644 cnuasdev.h $(DESTDIR)$(INCDIR)/
+	install -m 0644 cnuasdev.h cnuaslink_frame.h $(DESTDIR)$(INCDIR)/
 
 clean:
 	rm -f $(OBJS) $(SO_REAL) $(SO_NAME) $(SO_LINK)
