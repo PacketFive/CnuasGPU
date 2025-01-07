@@ -5,10 +5,22 @@ LDFLAGS ?= -L../libcnuasrt -L../libcnuasdev \
 LIBS    := -lcnuasrt -lcnuasdev
 
 all: cnuasrt_smoke multi_gpu_smoke compute_smoke sgemm_smoke compute_backend_smoke \
-     compute_so_smoke
+     compute_so_smoke cnuasir_object_smoke cnuasblas_smoke \
+     cnuasblas_host_smoke cnuaslink_frame_smoke
 
 cnuasrt_smoke: cnuasrt_smoke.c
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $< $(LIBS)
+
+# CnuasIR object header validator. Links only ../cnuasir/libcnuasir.a, with
+# no runtime and no device, so it runs anywhere.
+cnuasir_object_smoke: cnuasir_object_smoke.c ../cnuasir/libcnuasir.a
+	$(CC) $(CFLAGS) -o $@ $< ../cnuasir/libcnuasir.a
+
+# CnuasLink wire format. Compiles cnuaslink_frame.c directly rather than
+# linking libcnuasdev, because the frame layer has no device dependency
+# and pulling in the shared object would drag the ioctl paths in with it.
+cnuaslink_frame_smoke: cnuaslink_frame_smoke.c ../libcnuasdev/cnuaslink_frame.c
+	$(CC) $(CFLAGS) -o $@ $^
 
 multi_gpu_smoke: multi_gpu_smoke.c
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $< $(LIBS)
@@ -18,6 +30,28 @@ compute_smoke: compute_smoke.c
 
 sgemm_smoke: sgemm_smoke.c
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $< $(LIBS) -lm
+
+# CnuasBLAS. Needs both the BLAS shared object and the runtime it calls,
+# and its own -I because the header lives beside the implementation.
+cnuasblas_smoke: cnuasblas_smoke.c
+	$(CC) $(CFLAGS) -I../libcnuasblas \
+	    -L../libcnuasblas -Wl,-rpath,'$$ORIGIN/../libcnuasblas' \
+	    $(LDFLAGS) -o $@ $< -lcnuasblas $(LIBS) -lm
+
+# The same CnuasBLAS test, but with the runtime replaced by a host stub
+# over the compute backends, so it needs no device and runs on any build
+# machine. CnuasBLAS v0.1 has no kernels of its own, so this covers all
+# of its logic; cnuasblas_smoke above additionally proves it against
+# real device memory. --whole-archive for the same reason as
+# compute_backend_smoke: the loader's references to the built-in
+# backends are weak, and a weak undefined reference does not pull a
+# member out of an archive.
+cnuasblas_host_smoke: cnuasblas_smoke.c cnuasblas_host_stub.c \
+                      ../libcnuasblas/cnuasblas.c ../compute/libcnuas_compute.a
+	$(CC) $(CFLAGS) -I../libcnuasblas -I../compute/common -fopenmp -o $@ \
+	    cnuasblas_smoke.c cnuasblas_host_stub.c ../libcnuasblas/cnuasblas.c \
+	    -Wl,--whole-archive ../compute/libcnuas_compute.a -Wl,--no-whole-archive \
+	    -lpthread -lm -lgomp -ldl
 
 # Compute-backend ABI smoke test (Phase 6.1).
 # Links directly against ../compute/libcnuas_compute.a, no libcnuasrt.
@@ -40,8 +74,30 @@ compute_backend_smoke: compute_backend_smoke.c ../compute/libcnuas_compute.a
 compute_so_smoke: compute_so_smoke.c
 	$(CC) $(CFLAGS) -o $@ $< -ldl -lm
 
+# Tests needing neither a device nor a guest. Exit 77 is treated as a
+# skip, which is how a test reports that its gate is absent rather than
+# that it failed; nothing here should normally use it.
+HOST_TESTS := compute_backend_smoke compute_so_smoke cnuasir_object_smoke \
+              cnuasblas_host_smoke cnuaslink_frame_smoke
+
+check: $(HOST_TESTS)
+	@fail=0; skip=0; \
+	for t in $(HOST_TESTS); do \
+	    printf '== %s\n' "$$t"; \
+	    if ./$$t >/dev/null 2>&1; then \
+	        echo "   PASS"; \
+	    elif [ $$? -eq 77 ]; then \
+	        echo "   SKIP"; skip=$$((skip+1)); \
+	    else \
+	        echo "   FAIL"; ./$$t 2>&1 | tail -20; fail=$$((fail+1)); \
+	    fi; \
+	done; \
+	echo; echo "host tests: $$fail failure(s), $$skip skipped"; \
+	[ $$fail -eq 0 ]
+
 clean:
 	rm -f cnuasrt_smoke multi_gpu_smoke compute_smoke sgemm_smoke compute_backend_smoke \
-	      compute_so_smoke
+	      compute_so_smoke cnuasir_object_smoke cnuasblas_smoke \
+	      cnuasblas_host_smoke cnuaslink_frame_smoke
 
-.PHONY: all clean
+.PHONY: all check clean
