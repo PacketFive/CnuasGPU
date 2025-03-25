@@ -1,4 +1,4 @@
-SUBDIRS := libcnuasdev compute cnuasir libcnuasrt libcnuasblas test
+SUBDIRS := libcnuasdev compute cnuasir libcnuasrt libcnuasblas libcnuasccl test
 
 all: $(SUBDIRS)
 
@@ -17,7 +17,12 @@ libcnuasrt: libcnuasdev compute
 libcnuasblas: libcnuasrt
 	$(MAKE) -C libcnuasblas
 
-test: libcnuasrt libcnuasblas compute cnuasir
+# No dependency on libcnuasrt: v0.1 moves collective payloads over the
+# caller's bootstrap channel, so nothing here touches a device.
+libcnuasccl:
+	$(MAKE) -C libcnuasccl
+
+test: libcnuasrt libcnuasblas libcnuasccl compute cnuasir
 	$(MAKE) -C test
 
 # Runs only the tests that need no device and no guest.
@@ -31,5 +36,6 @@ install:
 	$(MAKE) -C libcnuasdev install
 	$(MAKE) -C libcnuasrt install
 	$(MAKE) -C libcnuasblas install
+	$(MAKE) -C libcnuasccl install
 
 .PHONY: all check clean install $(SUBDIRS)
