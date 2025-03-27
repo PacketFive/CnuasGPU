@@ -1,0 +1,254 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/*
+ * CnuasCCL bootstrap and collectives smoke test (roadmap 8.2b, 8.2c).
+ *
+ * The bootstrap callback is exercised with real threads rather than a
+ * loop that pretends to be several ranks. A single threaded stand in
+ * would let a rank observe the table before its peers had contributed,
+ * and would therefore pass whether or not the allgather is genuinely a
+ * rendezvous. The barrier based allgather below is what a caller would
+ * plausibly write, so the library is tested against its actual
+ * contract.
+ *
+ * The failure paths matter as much as the happy one here. Section 7 of
+ * docs/CnuasCCL_Bootstrap_Design.md decided that a malformed
+ * membership is reported rather than aborted, which is only true if
+ * every one of those paths is reached and returns the right status.
+ */
+
+#include "../libcnuasccl/cnuasccl.h"
+#include "../libcnuasccl/cnuasccl_priv.h"
+
+#include <math.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int failures;
+
+static void check(int cond, const char *what)
+{
+	if (cond) {
+		printf("  ok   %s\n", what);
+	} else {
+		printf("  FAIL %s\n", what);
+		failures++;
+	}
+}
+
+static void check_status(long got, long want, const char *what)
+{
+	if (got == want) {
+		printf("  ok   %s\n", what);
+	} else {
+		printf("  FAIL %s (got %ld, want %ld)\n", what, got, want);
+		failures++;
+	}
+}
+
+/* ------------------------------------------------------------------
+ * A real out of band allgather over threads.
+ * ------------------------------------------------------------------ */
+
+struct oob {
+	pthread_mutex_t  lock;
+	pthread_cond_t   cv;
+	int              n_ranks;
+	int              arrived;
+	int              departed;
+	unsigned         generation;
+	unsigned char   *staging;
+	size_t           stride;
+	int              corrupt_rank;	/* -1 for none, see below */
+	int              fail;		/* make the callback fail */
+};
+
+struct oob_ctx {
+	struct oob *shared;
+	int         rank;
+};
+
+/*
+ * Two barriers, not one. The obvious single barrier version is wrong:
+ * a rank that has copied its result out is free to call the next
+ * collective, and that call resizes the staging buffer for a different
+ * payload size while a slower peer is still reading the previous
+ * result out of it. The second barrier holds everyone until the last
+ * reader is done. This bit the test before it bit anything else, which
+ * is the point of running the ranks as real threads.
+ */
+static cnuasccl_status_t oob_allgather(const void *send, void *recv,
+				       size_t bytes, void *context)
+{
+	struct oob_ctx *ctx = context;
+	struct oob *s = ctx->shared;
+	unsigned my_gen;
+
+	if (s->fail)
+		return CNUASCCL_STATUS_UNREACHABLE;
+
+	pthread_mutex_lock(&s->lock);
+
+	if (s->staging == NULL || s->stride != bytes) {
+		free(s->staging);
+		s->stride  = bytes;
+		s->staging = calloc((size_t)s->n_ranks, bytes);
+		if (s->staging == NULL) {
+			pthread_mutex_unlock(&s->lock);
+			return CNUASCCL_STATUS_ALLOC_FAILED;
+		}
+	}
+
+	memcpy(s->staging + (size_t)ctx->rank * bytes, send, bytes);
+
+	my_gen = s->generation;
+	if (++s->arrived == s->n_ranks) {
+		s->arrived = 0;
+		s->generation++;
+		pthread_cond_broadcast(&s->cv);
+	} else {
+		while (s->generation == my_gen)
+			pthread_cond_wait(&s->cv, &s->lock);
+	}
+
+	memcpy(recv, s->staging, (size_t)s->n_ranks * bytes);
+
+	/* Used to prove the library does not trust the callback: rewrite
+	 * one slot's rank field after the rendezvous. */
+	if (s->corrupt_rank >= 0 && bytes == CNUASCCL_RECORD_BYTES) {
+		unsigned char *slot = (unsigned char *)recv +
+				      (size_t)s->corrupt_rank * bytes;
+		slot[8] = 0x7F;
+	}
+
+	my_gen = s->generation;
+	if (++s->departed == s->n_ranks) {
+		s->departed = 0;
+		s->generation++;
+		pthread_cond_broadcast(&s->cv);
+	} else {
+		while (s->generation == my_gen)
+			pthread_cond_wait(&s->cv, &s->lock);
+	}
+
+	pthread_mutex_unlock(&s->lock);
+	return CNUASCCL_STATUS_SUCCESS;
+}
+
+static void oob_init(struct oob *s, int n_ranks)
+{
+	memset(s, 0, sizeof(*s));
+	pthread_mutex_init(&s->lock, NULL);
+	pthread_cond_init(&s->cv, NULL);
+	s->n_ranks      = n_ranks;
+	s->corrupt_rank = -1;
+}
+
+static void oob_fini(struct oob *s)
+{
+	free(s->staging);
+	pthread_mutex_destroy(&s->lock);
+	pthread_cond_destroy(&s->cv);
+}
+
+/* ------------------------------------------------------------------
+ * Worker: build a communicator, then run the collectives.
+ * ------------------------------------------------------------------ */
+
+#define NRANKS  4
+#define COUNT   8
+
+struct worker_arg {
+	struct oob        *shared;
+	int                rank;
+	uint16_t           gpu_id;
+	cnuasccl_status_t  init_status;
+
+	int      size_seen;
+	int      rank_seen;
+	uint16_t gpu_of_last;
+	int      ring_next;
+	int      ring_prev;
+
+	float    reduced[COUNT];
+	float    bcast[COUNT];
+	float    gathered[NRANKS * COUNT];
+	cnuasccl_status_t coll_status;
+};
+
+static void *worker(void *argp)
+{
+	struct worker_arg *a = argp;
+	struct oob_ctx ctx = { a->shared, a->rank };
+	struct cnuasccl_bootstrap boot;
+	cnuasccl_comm_t *comm = NULL;
+	float contrib[COUNT];
+	cnuasccl_status_t st;
+	int i;
+
+	boot.allgather = oob_allgather;
+	boot.context   = &ctx;
+	boot.n_ranks   = NRANKS;
+	boot.rank      = a->rank;
+
+	a->init_status = cnuasccl_comm_init_rank(&comm, &boot, a->gpu_id);
+	if (a->init_status != CNUASCCL_STATUS_SUCCESS)
+		return NULL;
+
+	a->size_seen = cnuasccl_comm_size(comm);
+	a->rank_seen = cnuasccl_comm_rank(comm);
+	cnuasccl_comm_gpu_of(comm, NRANKS - 1, &a->gpu_of_last);
+	cnuasccl_comm_ring_next(comm, &a->ring_next);
+	cnuasccl_comm_ring_prev(comm, &a->ring_prev);
+
+	/* Values chosen so the sum is exact in binary floating point and
+	 * so a rank that reduced only its own contribution would differ. */
+	for (i = 0; i < COUNT; i++)
+		contrib[i] = (float)(a->rank + 1) * (float)(i + 1);
+
+	st = cnuasccl_all_reduce(contrib, a->reduced, COUNT, CNUASCCL_FLOAT32,
+				 CNUASCCL_SUM, comm);
+	if (st != CNUASCCL_STATUS_SUCCESS) {
+		a->coll_status = st;
+		cnuasccl_comm_destroy(comm);
+		return NULL;
+	}
+
+	for (i = 0; i < COUNT; i++)
+		a->bcast[i] = (float)(a->rank * 1000 + i);
+	st = cnuasccl_broadcast(a->bcast, a->bcast, COUNT, CNUASCCL_FLOAT32,
+				2, comm);
+	if (st != CNUASCCL_STATUS_SUCCESS) {
+		a->coll_status = st;
+		cnuasccl_comm_destroy(comm);
+		return NULL;
+	}
+
+	st = cnuasccl_all_gather(contrib, a->gathered, COUNT,
+				 CNUASCCL_FLOAT32, comm);
+	a->coll_status = st;
+
+	cnuasccl_comm_destroy(comm);
+	return NULL;
+}
+
+static void run_group(struct oob *s, struct worker_arg *args,
+		      const uint16_t *gpu_ids)
+{
+	pthread_t th[NRANKS];
+	int i;
+
+	for (i = 0; i < NRANKS; i++) {
+		memset(&args[i], 0, sizeof(args[i]));
+		args[i].shared = s;
+		args[i].rank   = i;
+		args[i].gpu_id = gpu_ids[i];
+		pthread_create(&th[i], NULL, worker, &args[i]);
+	}
+	for (i = 0; i < NRANKS; i++)
+		pthread_join(th[i], NULL);
+}
+
+/* ------------------------------------------------------------------ */
+
