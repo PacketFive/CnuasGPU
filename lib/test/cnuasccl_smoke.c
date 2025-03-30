@@ -252,3 +252,118 @@ static void run_group(struct oob *s, struct worker_arg *args,
 
 /* ------------------------------------------------------------------ */
 
+static void test_record_format(void)
+{
+	uint8_t rec[CNUASCCL_RECORD_BYTES];
+	uint16_t gpu;
+	uint32_t rank;
+	int ok;
+
+	puts("record wire format");
+
+	check(sizeof(rec) == 16, "the record is 16 bytes");
+
+	cnuasccl_record_encode(rec, 0x1234u, 7u);
+
+	/* Pinned against literals. The record crosses between processes
+	 * that may be built by different compilers, so a change to field
+	 * order, width or endianness has to fail here rather than as an
+	 * unexplained bootstrap failure on a peer. */
+	ok = rec[0] == 0x52 && rec[1] == 0x4C && rec[2] == 0x43 && rec[3] == 0x43;
+	check(ok, "magic is CCLR little endian at offset 0");
+	check(rec[4] == CNUASCCL_VERSION_MINOR && rec[5] == CNUASCCL_VERSION_MAJOR,
+	      "version is minor then major at offset 4");
+	check(rec[6] == 0x34 && rec[7] == 0x12, "gpu_id little endian at offset 6");
+	check(rec[8] == 7 && rec[9] == 0 && rec[10] == 0 && rec[11] == 0,
+	      "rank little endian at offset 8");
+	check(rec[12] == 0 && rec[13] == 0 && rec[14] == 0 && rec[15] == 0,
+	      "reserved is zero at offset 12");
+
+	check_status(cnuasccl_record_decode(rec, &gpu, &rank),
+		     CNUASCCL_STATUS_SUCCESS, "a well formed record decodes");
+	check(gpu == 0x1234u && rank == 7u, "the round trip preserves both fields");
+
+	cnuasccl_record_encode(rec, 5u, 1u);
+	rec[0] ^= 0xFFu;
+	check_status(cnuasccl_record_decode(rec, &gpu, &rank),
+		     CNUASCCL_STATUS_BOOTSTRAP_FAIL, "a bad magic is refused");
+
+	cnuasccl_record_encode(rec, 5u, 1u);
+	rec[5] = CNUASCCL_VERSION_MAJOR + 1;
+	check_status(cnuasccl_record_decode(rec, &gpu, &rank),
+		     CNUASCCL_STATUS_BOOTSTRAP_FAIL,
+		     "a different major version is refused");
+
+	/* A peer that sets reserved is a peer using a field this build
+	 * does not know about; carrying on would misread it later. */
+	cnuasccl_record_encode(rec, 5u, 1u);
+	rec[12] = 1u;
+	check_status(cnuasccl_record_decode(rec, &gpu, &rank),
+		     CNUASCCL_STATUS_BOOTSTRAP_FAIL,
+		     "a non zero reserved field is refused");
+}
+
+static void test_argument_rejection(void)
+{
+	struct oob s;
+	struct oob_ctx ctx;
+	struct cnuasccl_bootstrap boot;
+	cnuasccl_comm_t *comm = (cnuasccl_comm_t *)0x1;
+
+	puts("");
+	puts("bootstrap argument checking");
+
+	oob_init(&s, 1);
+	ctx.shared = &s;
+	ctx.rank   = 0;
+
+	boot.allgather = oob_allgather;
+	boot.context   = &ctx;
+	boot.n_ranks   = 1;
+	boot.rank      = 0;
+
+	check_status(cnuasccl_comm_init_rank(NULL, &boot, 1),
+		     CNUASCCL_STATUS_INVALID_VALUE, "a NULL out pointer is refused");
+
+	check_status(cnuasccl_comm_init_rank(&comm, NULL, 1),
+		     CNUASCCL_STATUS_INVALID_VALUE, "a NULL bootstrap is refused");
+	check(comm == NULL, "out is cleared even when the arguments are refused");
+
+	boot.allgather = NULL;
+	check_status(cnuasccl_comm_init_rank(&comm, &boot, 1),
+		     CNUASCCL_STATUS_INVALID_VALUE, "a NULL callback is refused");
+	boot.allgather = oob_allgather;
+
+	boot.n_ranks = 0;
+	check_status(cnuasccl_comm_init_rank(&comm, &boot, 1),
+		     CNUASCCL_STATUS_INVALID_VALUE, "n_ranks of zero is refused");
+
+	boot.n_ranks = CNUASCCL_MAX_RANKS + 1;
+	check_status(cnuasccl_comm_init_rank(&comm, &boot, 1),
+		     CNUASCCL_STATUS_INVALID_VALUE, "n_ranks past the cap is refused");
+	boot.n_ranks = 1;
+
+	boot.rank = 1;
+	check_status(cnuasccl_comm_init_rank(&comm, &boot, 1),
+		     CNUASCCL_STATUS_INVALID_VALUE, "a rank outside 0..n-1 is refused");
+	boot.rank = -1;
+	check_status(cnuasccl_comm_init_rank(&comm, &boot, 1),
+		     CNUASCCL_STATUS_INVALID_VALUE, "a negative rank is refused");
+	boot.rank = 0;
+
+	/* 0 is CNUASLINK_GPU_INVALID and 0xFFFF is the broadcast
+	 * identifier. A rank claiming either is unaddressable. */
+	check_status(cnuasccl_comm_init_rank(&comm, &boot, 0),
+		     CNUASCCL_STATUS_INVALID_VALUE, "gpu_id 0 is refused");
+	check_status(cnuasccl_comm_init_rank(&comm, &boot, 0xFFFFu),
+		     CNUASCCL_STATUS_INVALID_VALUE, "the broadcast gpu_id is refused");
+
+	s.fail = 1;
+	check_status(cnuasccl_comm_init_rank(&comm, &boot, 1),
+		     CNUASCCL_STATUS_BOOTSTRAP_FAIL,
+		     "a failing callback surfaces as a bootstrap failure");
+	s.fail = 0;
+
+	oob_fini(&s);
+}
+
