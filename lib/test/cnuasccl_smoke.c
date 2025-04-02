@@ -367,3 +367,194 @@ static void test_argument_rejection(void)
 	oob_fini(&s);
 }
 
+static void test_happy_path(void)
+{
+	struct oob s;
+	struct worker_arg args[NRANKS];
+	static const uint16_t ids[NRANKS] = { 40, 10, 30, 20 };
+	int i, all_ok = 1, agree = 1;
+	float want[COUNT];
+
+	puts("");
+	puts("four ranks bootstrap and run collectives");
+
+	oob_init(&s, NRANKS);
+	run_group(&s, args, ids);
+
+	for (i = 0; i < NRANKS; i++)
+		if (args[i].init_status != CNUASCCL_STATUS_SUCCESS)
+			all_ok = 0;
+	check(all_ok, "every rank built a communicator");
+
+	for (i = 0; i < NRANKS; i++)
+		if (args[i].size_seen != NRANKS || args[i].rank_seen != i)
+			agree = 0;
+	check(agree, "every rank sees the same size and its own rank");
+
+	/* gpu_ids are deliberately not in rank order. Section 7 decided
+	 * rank order need not follow gpu_id order, so a table that had
+	 * quietly sorted them would break communicator splitting later. */
+	agree = 1;
+	for (i = 0; i < NRANKS; i++)
+		if (args[i].gpu_of_last != ids[NRANKS - 1])
+			agree = 0;
+	check(agree, "rank order is the caller's, not sorted by gpu_id");
+
+	check(args[0].ring_next == 1 && args[0].ring_prev == NRANKS - 1,
+	      "ring neighbours wrap at rank 0");
+	check(args[NRANKS - 1].ring_next == 0,
+	      "ring neighbours wrap at the last rank");
+
+	for (i = 0; i < NRANKS; i++)
+		if (args[i].coll_status != CNUASCCL_STATUS_SUCCESS)
+			all_ok = 0;
+	check(all_ok, "every collective succeeded on every rank");
+
+	/* sum over ranks of (rank+1)*(i+1) = (i+1) * n(n+1)/2 */
+	for (i = 0; i < COUNT; i++)
+		want[i] = (float)(i + 1) * (float)(NRANKS * (NRANKS + 1) / 2);
+
+	agree = 1;
+	for (i = 0; i < NRANKS; i++)
+		if (memcmp(args[i].reduced, want, sizeof(want)) != 0)
+			agree = 0;
+	check(agree, "all_reduce sums correctly");
+
+	/* Bit identical, not merely close. An allreduce whose result
+	 * depends on which rank asked is not an allreduce, and float
+	 * addition is not associative, so this is a real constraint. */
+	agree = 1;
+	for (i = 1; i < NRANKS; i++)
+		if (memcmp(args[i].reduced, args[0].reduced,
+			   sizeof(args[0].reduced)) != 0)
+			agree = 0;
+	check(agree, "every rank gets bit identical all_reduce output");
+
+	agree = 1;
+	for (i = 0; i < NRANKS; i++) {
+		int k;
+
+		for (k = 0; k < COUNT; k++)
+			if (args[i].bcast[k] != (float)(2 * 1000 + k))
+				agree = 0;
+	}
+	check(agree, "broadcast delivers the root's data everywhere, in place");
+
+	agree = 1;
+	for (i = 0; i < NRANKS; i++) {
+		int r, k;
+
+		for (r = 0; r < NRANKS; r++)
+			for (k = 0; k < COUNT; k++)
+				if (args[i].gathered[r * COUNT + k] !=
+				    (float)((r + 1) * (k + 1)))
+					agree = 0;
+	}
+	check(agree, "all_gather lays contributions out in rank order");
+
+	oob_fini(&s);
+}
+
+static void test_membership_rejection(void)
+{
+	struct oob s;
+	struct worker_arg args[NRANKS];
+	static const uint16_t dup[NRANKS] = { 11, 22, 22, 44 };
+	static const uint16_t ok_ids[NRANKS] = { 11, 22, 33, 44 };
+	int i, saw_dup = 0, saw_bad = 0;
+
+	puts("");
+	puts("a malformed membership is reported, not aborted");
+
+	oob_init(&s, NRANKS);
+	run_group(&s, args, dup);
+	for (i = 0; i < NRANKS; i++)
+		if (args[i].init_status == CNUASCCL_STATUS_DUPLICATE_GPU)
+			saw_dup++;
+	check(saw_dup == NRANKS,
+	      "two ranks on one gpu_id is refused on every rank");
+	oob_fini(&s);
+
+	/*
+	 * The callback promises rank order. This one breaks the promise
+	 * after the rendezvous. A library that trusted the slot index
+	 * would build a table mapping the wrong rank to the wrong
+	 * accelerator and every later send would go to the wrong peer.
+	 */
+	oob_init(&s, NRANKS);
+	s.corrupt_rank = 1;
+	run_group(&s, args, ok_ids);
+	for (i = 0; i < NRANKS; i++)
+		if (args[i].init_status == CNUASCCL_STATUS_DUPLICATE_RANK)
+			saw_bad++;
+	check(saw_bad == NRANKS,
+	      "a record whose rank disagrees with its slot is refused");
+	oob_fini(&s);
+}
+
+static void test_single_rank(void)
+{
+	struct oob s;
+	struct oob_ctx ctx;
+	struct cnuasccl_bootstrap boot;
+	cnuasccl_comm_t *comm = NULL;
+	float src[4] = { 1.0f, 2.0f, 3.0f, 4.0f };
+	float dst[4] = { 0 };
+	int next = -1, prev = -1, rank_of = -1;
+
+	puts("");
+	puts("a communicator of one");
+
+	oob_init(&s, 1);
+	ctx.shared = &s;
+	ctx.rank   = 0;
+	boot.allgather = oob_allgather;
+	boot.context   = &ctx;
+	boot.n_ranks   = 1;
+	boot.rank      = 0;
+
+	check_status(cnuasccl_comm_init_rank(&comm, &boot, 99),
+		     CNUASCCL_STATUS_SUCCESS, "one rank bootstraps");
+
+	cnuasccl_comm_ring_next(comm, &next);
+	cnuasccl_comm_ring_prev(comm, &prev);
+	check(next == 0 && prev == 0, "a ring of one is its own neighbour");
+
+	check_status(cnuasccl_comm_rank_of(comm, 99, &rank_of),
+		     CNUASCCL_STATUS_SUCCESS, "rank_of finds a known gpu_id");
+	check(rank_of == 0, "rank_of returns the right rank");
+	check_status(cnuasccl_comm_rank_of(comm, 98, &rank_of),
+		     CNUASCCL_STATUS_MISSING_RANK,
+		     "rank_of reports an unknown gpu_id");
+
+	/* The n_ranks == 1 shortcut skips the channel entirely, so it
+	 * needs its own coverage or a broken copy would go unseen. */
+	check_status(cnuasccl_all_reduce(src, dst, 4, CNUASCCL_FLOAT32,
+					 CNUASCCL_SUM, comm),
+		     CNUASCCL_STATUS_SUCCESS, "all_reduce over one rank");
+	check(memcmp(src, dst, sizeof(src)) == 0,
+	      "all_reduce over one rank copies the input");
+
+	memset(dst, 0, sizeof(dst));
+	check_status(cnuasccl_broadcast(src, dst, 4, CNUASCCL_FLOAT32, 0, comm),
+		     CNUASCCL_STATUS_SUCCESS, "broadcast over one rank");
+	check(memcmp(src, dst, sizeof(src)) == 0,
+	      "broadcast over one rank copies the input");
+
+	check_status(cnuasccl_all_reduce(src, src, 4, CNUASCCL_FLOAT32,
+					 CNUASCCL_SUM, comm),
+		     CNUASCCL_STATUS_SUCCESS,
+		     "an in place all_reduce over one rank is a no op");
+	check(src[0] == 1.0f && src[3] == 4.0f,
+	      "the in place no op did not double the values");
+
+	cnuasccl_comm_destroy(comm);
+	cnuasccl_comm_destroy(NULL);
+	check(1, "destroying NULL is safe");
+
+	check(cnuasccl_comm_rank(NULL) == -1 && cnuasccl_comm_size(NULL) == -1,
+	      "rank and size of NULL report -1");
+
+	oob_fini(&s);
+}
+
