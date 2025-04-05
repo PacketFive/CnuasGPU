@@ -558,3 +558,120 @@ static void test_single_rank(void)
 	oob_fini(&s);
 }
 
+static void test_reduce_local(void)
+{
+	int32_t ai[4] = { 5, -3, 7, 0 };
+	int32_t bi[4] = { 2, 4, -1, 9 };
+	double  ad[3] = { 1.5, 2.5, 3.5 };
+	double  bd[3] = { 0.5, 0.5, 0.5 };
+	uint8_t au[3] = { 250, 10, 3 };
+	uint8_t bu[3] = { 10, 20, 30 };
+
+	puts("");
+	puts("local reduction, every type and operator");
+
+	check_status(cnuasccl_reduce_local(ai, bi, 4, CNUASCCL_INT32, CNUASCCL_SUM),
+		     CNUASCCL_STATUS_SUCCESS, "int32 sum runs");
+	check(ai[0] == 7 && ai[1] == 1 && ai[2] == 6 && ai[3] == 9,
+	      "int32 sum is correct, including negatives");
+
+	check_status(cnuasccl_reduce_local(ad, bd, 3, CNUASCCL_FLOAT64, CNUASCCL_PROD),
+		     CNUASCCL_STATUS_SUCCESS, "float64 product runs");
+	check(ad[0] == 0.75 && ad[1] == 1.25 && ad[2] == 1.75,
+	      "float64 product is correct");
+
+	/* Unsigned wraps rather than saturating, which is what every
+	 * comparable library does; asserting it stops a later change to
+	 * saturation passing unnoticed. */
+	check_status(cnuasccl_reduce_local(au, bu, 3, CNUASCCL_UINT8, CNUASCCL_SUM),
+		     CNUASCCL_STATUS_SUCCESS, "uint8 sum runs");
+	check(au[0] == 4, "uint8 sum wraps rather than saturating");
+
+	{
+		int64_t a[3] = { 1, 5, 9 };
+		int64_t b[3] = { 4, 2, 9 };
+
+		cnuasccl_reduce_local(a, b, 3, CNUASCCL_INT64, CNUASCCL_MIN);
+		check(a[0] == 1 && a[1] == 2 && a[2] == 9, "int64 min is correct");
+	}
+	{
+		float a[3] = { 1.0f, 5.0f, -2.0f };
+		float b[3] = { 4.0f, 2.0f, -9.0f };
+
+		cnuasccl_reduce_local(a, b, 3, CNUASCCL_FLOAT32, CNUASCCL_MAX);
+		check(a[0] == 4.0f && a[1] == 5.0f && a[2] == -2.0f,
+		      "float32 max is correct");
+	}
+
+	check_status(cnuasccl_reduce_local(NULL, bi, 1, CNUASCCL_INT32, CNUASCCL_SUM),
+		     CNUASCCL_STATUS_INVALID_VALUE, "a NULL accumulator is refused");
+	check_status(cnuasccl_reduce_local(ai, bi, 1, (cnuasccl_datatype_t)99,
+					   CNUASCCL_SUM),
+		     CNUASCCL_STATUS_INVALID_VALUE, "an unknown datatype is refused");
+	check_status(cnuasccl_reduce_local(ai, bi, 1, CNUASCCL_INT32,
+					   (cnuasccl_redop_t)99),
+		     CNUASCCL_STATUS_INVALID_VALUE, "an unknown operator is refused");
+	check_status(cnuasccl_reduce_local(ai, bi, 0, CNUASCCL_INT32, CNUASCCL_SUM),
+		     CNUASCCL_STATUS_SUCCESS, "a count of zero is a no op");
+
+	check(cnuasccl_type_size(CNUASCCL_INT8) == 1 &&
+	      cnuasccl_type_size(CNUASCCL_FLOAT32) == 4 &&
+	      cnuasccl_type_size(CNUASCCL_FLOAT64) == 8,
+	      "type sizes are reported correctly");
+	check(cnuasccl_type_size((cnuasccl_datatype_t)99) == 0,
+	      "an unknown type has size zero");
+}
+
+static void test_collective_rejection(void)
+{
+	struct oob s;
+	struct oob_ctx ctx;
+	struct cnuasccl_bootstrap boot;
+	cnuasccl_comm_t *comm = NULL;
+	float buf[4] = { 0 };
+
+	puts("");
+	puts("collective argument checking");
+
+	oob_init(&s, 1);
+	ctx.shared = &s;
+	ctx.rank   = 0;
+	boot.allgather = oob_allgather;
+	boot.context   = &ctx;
+	boot.n_ranks   = 1;
+	boot.rank      = 0;
+	cnuasccl_comm_init_rank(&comm, &boot, 1);
+
+	check_status(cnuasccl_all_reduce(NULL, buf, 4, CNUASCCL_FLOAT32,
+					 CNUASCCL_SUM, comm),
+		     CNUASCCL_STATUS_INVALID_VALUE, "all_reduce refuses a NULL send");
+	check_status(cnuasccl_all_reduce(buf, buf, 4, CNUASCCL_FLOAT32,
+					 CNUASCCL_SUM, NULL),
+		     CNUASCCL_STATUS_INVALID_VALUE, "all_reduce refuses a NULL comm");
+	check_status(cnuasccl_all_reduce(buf, buf, 4, (cnuasccl_datatype_t)99,
+					 CNUASCCL_SUM, comm),
+		     CNUASCCL_STATUS_INVALID_VALUE, "all_reduce refuses a bad type");
+
+	check_status(cnuasccl_broadcast(buf, buf, 4, CNUASCCL_FLOAT32, 1, comm),
+		     CNUASCCL_STATUS_INVALID_VALUE,
+		     "broadcast refuses a root outside the communicator");
+	check_status(cnuasccl_broadcast(buf, buf, 4, CNUASCCL_FLOAT32, -1, comm),
+		     CNUASCCL_STATUS_INVALID_VALUE, "broadcast refuses a negative root");
+	check_status(cnuasccl_broadcast(NULL, buf, 4, CNUASCCL_FLOAT32, 0, comm),
+		     CNUASCCL_STATUS_INVALID_VALUE,
+		     "broadcast refuses a NULL send buffer on the root");
+
+	check_status(cnuasccl_all_gather(buf, buf, 0, CNUASCCL_FLOAT32, comm),
+		     CNUASCCL_STATUS_SUCCESS, "a count of zero is a no op");
+
+	/* count * sizeof(element) must not wrap, or the allocation
+	 * below it would be far smaller than the copy that follows. */
+	check_status(cnuasccl_all_gather(buf, buf, SIZE_MAX / 2,
+					 CNUASCCL_FLOAT64, comm),
+		     CNUASCCL_STATUS_INVALID_VALUE,
+		     "a count that would overflow the byte size is refused");
+
+	cnuasccl_comm_destroy(comm);
+	oob_fini(&s);
+}
+
