@@ -6,7 +6,7 @@ LIBS    := -lcnuasrt -lcnuasdev
 
 all: cnuasrt_smoke multi_gpu_smoke compute_smoke sgemm_smoke compute_backend_smoke \
      compute_so_smoke cnuasir_object_smoke cnuasblas_smoke \
-     cnuasblas_host_smoke cnuaslink_frame_smoke
+     cnuasblas_host_smoke cnuaslink_frame_smoke cnuasccl_smoke
 
 cnuasrt_smoke: cnuasrt_smoke.c
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $< $(LIBS)
@@ -21,6 +21,15 @@ cnuasir_object_smoke: cnuasir_object_smoke.c ../cnuasir/libcnuasir.a
 # and pulling in the shared object would drag the ioctl paths in with it.
 cnuaslink_frame_smoke: cnuaslink_frame_smoke.c ../libcnuasdev/cnuaslink_frame.c
 	$(CC) $(CFLAGS) -o $@ $^
+
+# CnuasCCL bootstrap and collectives. Compiles the library sources
+# directly for the same reason as the frame test: neither needs a device,
+# and v0.1 moves data over the caller's channel rather than the fabric.
+# -lpthread because the test runs its ranks as real threads; a single
+# threaded stand in would pass whether or not the allgather rendezvous.
+cnuasccl_smoke: cnuasccl_smoke.c ../libcnuasccl/cnuasccl_bootstrap.c \
+                ../libcnuasccl/cnuasccl_coll.c
+	$(CC) $(CFLAGS) -o $@ $^ -lpthread -lm
 
 multi_gpu_smoke: multi_gpu_smoke.c
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $< $(LIBS)
@@ -78,7 +87,7 @@ compute_so_smoke: compute_so_smoke.c
 # skip, which is how a test reports that its gate is absent rather than
 # that it failed; nothing here should normally use it.
 HOST_TESTS := compute_backend_smoke compute_so_smoke cnuasir_object_smoke \
-              cnuasblas_host_smoke cnuaslink_frame_smoke
+              cnuasblas_host_smoke cnuaslink_frame_smoke cnuasccl_smoke
 
 check: $(HOST_TESTS)
 	@fail=0; skip=0; \
@@ -98,6 +107,6 @@ check: $(HOST_TESTS)
 clean:
 	rm -f cnuasrt_smoke multi_gpu_smoke compute_smoke sgemm_smoke compute_backend_smoke \
 	      compute_so_smoke cnuasir_object_smoke cnuasblas_smoke \
-	      cnuasblas_host_smoke cnuaslink_frame_smoke
+	      cnuasblas_host_smoke cnuaslink_frame_smoke cnuasccl_smoke
 
 .PHONY: all check clean

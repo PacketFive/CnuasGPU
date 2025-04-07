@@ -675,3 +675,44 @@ static void test_collective_rejection(void)
 	oob_fini(&s);
 }
 
+static void test_status_strings(void)
+{
+	int i, ok = 1;
+
+	puts("");
+	puts("status strings");
+
+	for (i = 0; i <= CNUASCCL_STATUS_NOT_SUPPORTED; i++) {
+		const char *s = cnuasccl_status_str((cnuasccl_status_t)i);
+
+		if (s == NULL || strcmp(s, "unknown status") == 0)
+			ok = 0;
+	}
+	check(ok, "every status has its own string");
+	check(strcmp(cnuasccl_status_str((cnuasccl_status_t)999),
+		     "unknown status") == 0,
+	      "an out of range status is named rather than crashing");
+}
+
+int main(void)
+{
+	puts("CnuasCCL bootstrap and collectives smoke test");
+	puts("");
+
+	test_record_format();
+	test_argument_rejection();
+	test_happy_path();
+	test_membership_rejection();
+	test_single_rank();
+	test_reduce_local();
+	test_collective_rejection();
+	test_status_strings();
+
+	puts("");
+	if (failures == 0) {
+		puts("PASSED");
+		return 0;
+	}
+	printf("FAILED, %d check(s)\n", failures);
+	return 1;
+}
