@@ -159,3 +159,179 @@ static void mem_write32(uint64_t addr, uint32_t v)
 /* Instruction groups                                                  */
 /* ------------------------------------------------------------------ */
 
+static enum cnuasir_exec_status exec_op(struct cnuasir_cpu *c, uint32_t insn)
+{
+	uint64_t a = get_x(c, RS1(insn));
+	uint64_t b = get_x(c, RS2(insn));
+	unsigned f3 = FUNCT3(insn);
+	unsigned f7 = FUNCT7(insn);
+
+	if (f7 == 0 && f3 == 0) {
+		set_x(c, RD(insn), a + b);
+		return CNUASIR_EXEC_OK;
+	}
+	if (f7 == 0x20u && f3 == 0) {
+		set_x(c, RD(insn), a - b);
+		return CNUASIR_EXEC_OK;
+	}
+	if (f7 != 1)
+		return CNUASIR_EXEC_ERR_ILLEGAL;
+
+	switch (f3) {
+	case 0: /* mul: low 64 bits, signedness immaterial */
+		set_x(c, RD(insn), a * b);
+		return CNUASIR_EXEC_OK;
+	case 1: { /* mulh: high 64 bits of the signed product */
+		__int128 p = (__int128)(int64_t)a * (__int128)(int64_t)b;
+		set_x(c, RD(insn), (uint64_t)(p >> 64));
+		return CNUASIR_EXEC_OK;
+	}
+	case 4: { /* div, signed */
+		int64_t sa = (int64_t)a, sb = (int64_t)b;
+		/* RISC-V defines both of these rather than trapping, and
+		 * the C forms are undefined behaviour, so they must be
+		 * special cased and not merely left to the host. */
+		if (sb == 0)
+			set_x(c, RD(insn), UINT64_MAX);
+		else if (sa == INT64_MIN && sb == -1)
+			set_x(c, RD(insn), (uint64_t)INT64_MIN);
+		else
+			set_x(c, RD(insn), (uint64_t)(sa / sb));
+		return CNUASIR_EXEC_OK;
+	}
+	default:
+		return CNUASIR_EXEC_ERR_ILLEGAL;
+	}
+}
+
+static enum cnuasir_exec_status exec_op_imm(struct cnuasir_cpu *c,
+					    uint32_t insn)
+{
+	uint64_t a = get_x(c, RS1(insn));
+	unsigned shamt = (insn >> 20) & 0x3Fu;
+	unsigned f6 = FUNCT6(insn);
+
+	switch (FUNCT3(insn)) {
+	case 0: /* addi */
+		set_x(c, RD(insn), a + (uint64_t)sext(insn >> 20, 12));
+		return CNUASIR_EXEC_OK;
+	case 1: /* slli */
+		if (f6 != 0)
+			return CNUASIR_EXEC_ERR_ILLEGAL;
+		set_x(c, RD(insn), a << shamt);
+		return CNUASIR_EXEC_OK;
+	case 5: /* srli, logical */
+		if (f6 != 0)
+			return CNUASIR_EXEC_ERR_ILLEGAL;
+		set_x(c, RD(insn), a >> shamt);
+		return CNUASIR_EXEC_OK;
+	default:
+		return CNUASIR_EXEC_ERR_ILLEGAL;
+	}
+}
+
+static enum cnuasir_exec_status exec_branch(struct cnuasir_cpu *c,
+					    uint32_t insn, uint64_t *next)
+{
+	int64_t a = (int64_t)get_x(c, RS1(insn));
+	int64_t b = (int64_t)get_x(c, RS2(insn));
+	int take;
+
+	switch (FUNCT3(insn)) {
+	case 0: take = (a == b); break;
+	case 1: take = (a != b); break;
+	case 4: take = (a < b);  break;
+	case 5: take = (a >= b); break;
+	default: return CNUASIR_EXEC_ERR_ILLEGAL;
+	}
+
+	if (take) {
+		/* B-type immediate: [12|10:5] in 31:25, [4:1|11] in 11:7. */
+		uint64_t imm = (((insn >> 31) & 1u) << 12) |
+			       (((insn >> 7) & 1u) << 11) |
+			       (((insn >> 25) & 0x3Fu) << 5) |
+			       (((insn >> 8) & 0xFu) << 1);
+		*next = c->pc + (uint64_t)sext(imm, 13);
+	}
+	return CNUASIR_EXEC_OK;
+}
+
+static enum cnuasir_exec_status exec_load(struct cnuasir_cpu *c, uint32_t insn)
+{
+	if (FUNCT3(insn) != 2)
+		return CNUASIR_EXEC_ERR_ILLEGAL; /* only lw */
+	uint64_t addr = get_x(c, RS1(insn)) + (uint64_t)sext(insn >> 20, 12);
+	set_x(c, RD(insn), (uint64_t)(int64_t)(int32_t)mem_read32(addr));
+	return CNUASIR_EXEC_OK;
+}
+
+static enum cnuasir_exec_status exec_store(struct cnuasir_cpu *c, uint32_t insn)
+{
+	if (FUNCT3(insn) != 2)
+		return CNUASIR_EXEC_ERR_ILLEGAL; /* only sw */
+	uint64_t imm = (((insn >> 25) & 0x7Fu) << 5) | ((insn >> 7) & 0x1Fu);
+	uint64_t addr = get_x(c, RS1(insn)) + (uint64_t)sext(imm, 12);
+	mem_write32(addr, (uint32_t)get_x(c, RS2(insn)));
+	return CNUASIR_EXEC_OK;
+}
+
+static enum cnuasir_exec_status exec_op_fp(struct cnuasir_cpu *c, uint32_t insn)
+{
+	unsigned rd = RD(insn), rs1 = RS1(insn), rs2 = RS2(insn);
+	unsigned rm = FUNCT3(insn);
+
+	/* The subset allows the five IEEE modes and dyn. Only fcvt.w.s
+	 * actually varies with the mode; the arithmetic below is evaluated
+	 * in round to nearest even, which is what both rne and the host
+	 * default give. A mode outside the set is a reserved encoding. */
+	if (rm > 4 && rm != 7)
+		return CNUASIR_EXEC_ERR_ILLEGAL;
+
+	switch (FUNCT7(insn)) {
+	case 0x00: /* fadd.s */
+		c->f[rd].f = c->f[rs1].f + c->f[rs2].f;
+		return CNUASIR_EXEC_OK;
+	case 0x08: /* fmul.s */
+		c->f[rd].f = c->f[rs1].f * c->f[rs2].f;
+		return CNUASIR_EXEC_OK;
+	case 0x68: /* fcvt.s.w */
+		if (rs2 != 0)
+			return CNUASIR_EXEC_ERR_ILLEGAL;
+		c->f[rd].f = (float)(int32_t)get_x(c, rs1);
+		return CNUASIR_EXEC_OK;
+	case 0x60: { /* fcvt.w.s */
+		if (rs2 != 0)
+			return CNUASIR_EXEC_ERR_ILLEGAL;
+		float x = c->f[rs1].f;
+		double r;
+		switch (rm) {
+		case 1:  r = trunc((double)x);       break; /* rtz */
+		case 2:  r = floor((double)x);       break; /* rdn */
+		case 3:  r = ceil((double)x);        break; /* rup */
+		case 4:  r = round((double)x);       break; /* rmm */
+		default: r = nearbyint((double)x);   break; /* rne, dyn */
+		}
+		/* Out of range and NaN saturate rather than wrap. Casting
+		 * them to int32_t in C is undefined, so the clamp is not
+		 * optional. */
+		int32_t out;
+		if (isnan((double)x))
+			out = INT32_MAX;
+		else if (r >= 2147483648.0)
+			out = INT32_MAX;
+		else if (r <= -2147483649.0)
+			out = INT32_MIN;
+		else
+			out = (int32_t)r;
+		set_x(c, rd, (uint64_t)(int64_t)out);
+		return CNUASIR_EXEC_OK;
+	}
+	default:
+		return CNUASIR_EXEC_ERR_ILLEGAL;
+	}
+}
+
+/* ------------------------------------------------------------------ */
+/* Vector configuration and memory                                     */
+/* ------------------------------------------------------------------ */
+
