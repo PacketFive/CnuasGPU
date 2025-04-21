@@ -335,3 +335,145 @@ static enum cnuasir_exec_status exec_op_fp(struct cnuasir_cpu *c, uint32_t insn)
 /* Vector configuration and memory                                     */
 /* ------------------------------------------------------------------ */
 
+static enum cnuasir_exec_status exec_vsetvl(struct cnuasir_cpu *c,
+					    uint32_t insn)
+{
+	unsigned rd = RD(insn), rs1 = RS1(insn);
+	uint32_t vtype;
+	uint64_t avl;
+	int avl_is_immediate = 0;
+
+	if (((insn >> 31) & 1u) == 0) {          /* vsetvli */
+		vtype = (insn >> 20) & 0x7FFu;
+	} else if (((insn >> 30) & 3u) == 3u) {  /* vsetivli */
+		vtype = (insn >> 20) & 0x3FFu;
+		avl = rs1;                       /* the field is a uimm5 */
+		avl_is_immediate = 1;
+	} else if (FUNCT7(insn) == 0x40u) {      /* vsetvl */
+		vtype = (uint32_t)get_x(c, RS2(insn));
+	} else {
+		return CNUASIR_EXEC_ERR_ILLEGAL;
+	}
+
+	if (!vtype_supported(vtype))
+		return CNUASIR_EXEC_ERR_VTYPE;
+
+	if (!avl_is_immediate) {
+		if (rs1 != 0) {
+			avl = get_x(c, rs1);
+		} else if (rd != 0) {
+			avl = CNUASIR_VLMAX;   /* vsetvli rd, x0 asks for VLMAX */
+		} else {
+			/* Neither field names a register: keep the current
+			 * vl and only change vtype. */
+			c->vtype = vtype;
+			return CNUASIR_EXEC_OK;
+		}
+	}
+
+	c->vl = (avl < CNUASIR_VLMAX) ? avl : CNUASIR_VLMAX;
+	c->vtype = vtype;
+	set_x(c, rd, c->vl);
+	return CNUASIR_EXEC_OK;
+}
+
+static enum cnuasir_exec_status exec_vload(struct cnuasir_cpu *c, uint32_t insn)
+{
+	unsigned vd = RD(insn);
+	unsigned mop = (insn >> 26) & 3u;
+	uint64_t base = get_x(c, RS1(insn));
+	int64_t stride;
+
+	if (((insn >> 29) & 7u) != 0 || ((insn >> 28) & 1u) != 0)
+		return CNUASIR_EXEC_ERR_ILLEGAL; /* segment or wide element */
+
+	if (mop == 0) {
+		if (RS2(insn) != 0)
+			return CNUASIR_EXEC_ERR_ILLEGAL;
+		stride = 4;
+	} else if (mop == 2) {
+		stride = (int64_t)get_x(c, RS2(insn));
+	} else {
+		return CNUASIR_EXEC_ERR_ILLEGAL; /* indexed: out of subset */
+	}
+
+	for (uint64_t i = 0; i < c->vl; i++)
+		if (active(c, insn, (unsigned)i))
+			c->v[vd][i].u =
+				mem_read32(base + (uint64_t)((int64_t)i * stride));
+	return CNUASIR_EXEC_OK;
+}
+
+static enum cnuasir_exec_status exec_vstore(struct cnuasir_cpu *c,
+					    uint32_t insn)
+{
+	unsigned vs3 = RD(insn);
+	unsigned mop = (insn >> 26) & 3u;
+	uint64_t base = get_x(c, RS1(insn));
+	int64_t stride;
+
+	if (((insn >> 29) & 7u) != 0 || ((insn >> 28) & 1u) != 0)
+		return CNUASIR_EXEC_ERR_ILLEGAL;
+
+	if (mop == 0) {
+		if (RS2(insn) != 0)
+			return CNUASIR_EXEC_ERR_ILLEGAL;
+		stride = 4;
+	} else if (mop == 2) {
+		stride = (int64_t)get_x(c, RS2(insn));
+	} else {
+		return CNUASIR_EXEC_ERR_ILLEGAL;
+	}
+
+	for (uint64_t i = 0; i < c->vl; i++)
+		if (active(c, insn, (unsigned)i))
+			mem_write32(base + (uint64_t)((int64_t)i * stride),
+				    c->v[vs3][i].u);
+	return CNUASIR_EXEC_OK;
+}
+
+static enum cnuasir_exec_status exec_load_fp(struct cnuasir_cpu *c,
+					     uint32_t insn)
+{
+	if (FUNCT3(insn) == 2) { /* flw */
+		uint64_t addr = get_x(c, RS1(insn)) +
+				(uint64_t)sext(insn >> 20, 12);
+		c->f[RD(insn)].u = mem_read32(addr);
+		return CNUASIR_EXEC_OK;
+	}
+	if (FUNCT3(insn) == 6)
+		return exec_vload(c, insn);
+	return CNUASIR_EXEC_ERR_ILLEGAL;
+}
+
+static enum cnuasir_exec_status exec_store_fp(struct cnuasir_cpu *c,
+					      uint32_t insn)
+{
+	if (FUNCT3(insn) == 2) { /* fsw */
+		uint64_t imm = (((insn >> 25) & 0x7Fu) << 5) |
+			       ((insn >> 7) & 0x1Fu);
+		uint64_t addr = get_x(c, RS1(insn)) + (uint64_t)sext(imm, 12);
+		mem_write32(addr, c->f[RS2(insn)].u);
+		return CNUASIR_EXEC_OK;
+	}
+	if (FUNCT3(insn) == 6)
+		return exec_vstore(c, insn);
+	return CNUASIR_EXEC_ERR_ILLEGAL;
+}
+
+/* ------------------------------------------------------------------ */
+/* Vector arithmetic                                                   */
+/* ------------------------------------------------------------------ */
+
+/* funct3 values that select the operand class within OP-V. */
+#define OPIVV 0u
+#define OPFVV 1u
+#define OPMVV 2u
+#define OPIVX 4u
+#define OPFVF 5u
+#define OPMVX 6u
+#define OPCFG 7u
+
+#define F6_MERGE_MV  0x17u
+#define F6_VWXUNARY  0x10u
+
