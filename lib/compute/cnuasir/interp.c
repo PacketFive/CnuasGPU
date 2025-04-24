@@ -477,3 +477,145 @@ static enum cnuasir_exec_status exec_store_fp(struct cnuasir_cpu *c,
 #define F6_MERGE_MV  0x17u
 #define F6_VWXUNARY  0x10u
 
+static enum cnuasir_exec_status exec_opv_arith(struct cnuasir_cpu *c,
+					       uint32_t insn)
+{
+	unsigned f6 = FUNCT6(insn), f3 = FUNCT3(insn);
+	unsigned vd = RD(insn), vs1 = RS1(insn), vs2 = RS2(insn);
+	uint64_t vl = c->vl;
+
+	/* Splats, extracts and merge share funct6 with each other rather
+	 * than with the arithmetic table, so they are decoded first. */
+	if (f6 == F6_MERGE_MV) {
+		if (VM(insn) == 0 && f3 == OPIVV) {          /* vmerge.vvm */
+			for (uint64_t i = 0; i < vl; i++)
+				c->v[vd][i] = mask_bit(c, (unsigned)i)
+					? c->v[vs1][i] : c->v[vs2][i];
+			return CNUASIR_EXEC_OK;
+		}
+		if (VM(insn) == 1 && vs2 == 0) {
+			if (f3 == OPIVX) {                   /* vmv.v.x */
+				uint32_t s = (uint32_t)get_x(c, vs1);
+				for (uint64_t i = 0; i < vl; i++)
+					c->v[vd][i].u = s;
+				return CNUASIR_EXEC_OK;
+			}
+			if (f3 == OPFVF) {                   /* vfmv.v.f */
+				for (uint64_t i = 0; i < vl; i++)
+					c->v[vd][i] = c->f[vs1];
+				return CNUASIR_EXEC_OK;
+			}
+		}
+		return CNUASIR_EXEC_ERR_ILLEGAL;
+	}
+
+	if (f6 == F6_VWXUNARY && VM(insn) == 1 && vs1 == 0) {
+		/* Element zero to a scalar. vd holds the destination scalar
+		 * register and vs2 the vector source, the reverse of every
+		 * other encoding here. Defined for any vl, including zero. */
+		if (f3 == OPMVV) {                           /* vmv.x.s */
+			set_x(c, vd, (uint64_t)(int64_t)c->v[vs2][0].i);
+			return CNUASIR_EXEC_OK;
+		}
+		if (f3 == OPFVV) {                           /* vfmv.f.s */
+			c->f[vd] = c->v[vs2][0];
+			return CNUASIR_EXEC_OK;
+		}
+		return CNUASIR_EXEC_ERR_ILLEGAL;
+	}
+
+	/* vfredusum.vs: ordered here, so every run gives the same answer.
+	 * The spec permits any reduction order, which is why a real device
+	 * may differ; the interpreter is the reproducible reference and
+	 * says so rather than pretending the choice does not exist. */
+	if (f6 == 0x01u && f3 == OPFVV) {
+		float acc = c->v[vs1][0].f;
+		for (uint64_t i = 0; i < vl; i++)
+			if (active(c, insn, (unsigned)i))
+				acc += c->v[vs2][i].f;
+		c->v[vd][0].f = acc;
+		return CNUASIR_EXEC_OK;
+	}
+
+	/* Mask producing compares write one bit per element and, unlike the
+	 * arithmetic below, must clear inactive bits rather than leave the
+	 * destination alone. */
+	if (f3 == OPFVV && (f6 == 0x1Bu || f6 == 0x18u)) {
+		for (uint64_t i = 0; i < vl; i++) {
+			int r = 0;
+			if (active(c, insn, (unsigned)i)) {
+				float a = c->v[vs2][i].f, b = c->v[vs1][i].f;
+				r = (f6 == 0x1Bu) ? (a < b) : (a == b);
+			}
+			mask_set(c, vd, (unsigned)i, r);
+		}
+		return CNUASIR_EXEC_OK;
+	}
+
+	if (f6 == 0x18u && f3 == OPMVV) {                    /* vmandn.mm */
+		if (VM(insn) == 0)
+			return CNUASIR_EXEC_ERR_ILLEGAL;
+		/* Mask logic operates on whole registers, not on vl
+		 * elements, and is never itself masked. */
+		for (unsigned w = 0; w < CNUASIR_VLMAX; w++)
+			c->v[vd][w].u = c->v[vs2][w].u & ~c->v[vs1][w].u;
+		return CNUASIR_EXEC_OK;
+	}
+
+	for (uint64_t i = 0; i < vl; i++) {
+		if (!active(c, insn, (unsigned)i))
+			continue;
+		union cnuasir_lane *d = &c->v[vd][i];
+		const union cnuasir_lane a = c->v[vs2][i];
+
+		if (f3 == OPIVV) {
+			const union cnuasir_lane b = c->v[vs1][i];
+			if (f6 == 0x00u)      d->i = a.i + b.i;
+			else if (f6 == 0x02u) d->i = a.i - b.i;
+			else return CNUASIR_EXEC_ERR_ILLEGAL;
+		} else if (f3 == OPMVV) {
+			if (f6 != 0x25u) return CNUASIR_EXEC_ERR_ILLEGAL;
+			d->i = a.i * c->v[vs1][i].i;
+		} else if (f3 == OPIVX) {
+			if (f6 != 0x00u) return CNUASIR_EXEC_ERR_ILLEGAL;
+			d->i = a.i + (int32_t)get_x(c, vs1);
+		} else if (f3 == OPMVX) {
+			if (f6 != 0x25u) return CNUASIR_EXEC_ERR_ILLEGAL;
+			d->i = a.i * (int32_t)get_x(c, vs1);
+		} else if (f3 == OPFVV) {
+			const union cnuasir_lane b = c->v[vs1][i];
+			switch (f6) {
+			case 0x00u: d->f = a.f + b.f; break;
+			case 0x02u: d->f = a.f - b.f; break;
+			case 0x24u: d->f = a.f * b.f; break;
+			/* An FMA multiplies vs1 by vs2 and accumulates
+			 * into vd, so vd is read as well as written.
+			 * fmaf, not a multiply then an add: the whole
+			 * point of the instruction is the single
+			 * rounding, and splitting it would make the
+			 * interpreter disagree with real hardware. */
+			case 0x2Cu: d->f = fmaf(b.f, a.f, d->f);  break;
+			case 0x2Eu: d->f = fmaf(b.f, a.f, -d->f); break;
+			default: return CNUASIR_EXEC_ERR_ILLEGAL;
+			}
+		} else if (f3 == OPFVF) {
+			if (f6 != 0x2Cu) return CNUASIR_EXEC_ERR_ILLEGAL;
+			d->f = fmaf(c->f[vs1].f, a.f, d->f);  /* vfmacc.vf */
+		} else {
+			return CNUASIR_EXEC_ERR_ILLEGAL;
+		}
+	}
+	return CNUASIR_EXEC_OK;
+}
+
+static enum cnuasir_exec_status exec_opv(struct cnuasir_cpu *c, uint32_t insn)
+{
+	if (FUNCT3(insn) == OPCFG)
+		return exec_vsetvl(c, insn);
+	return exec_opv_arith(c, insn);
+}
+
+/* ------------------------------------------------------------------ */
+/* Step and run                                                        */
+/* ------------------------------------------------------------------ */
+
