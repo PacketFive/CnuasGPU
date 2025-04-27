@@ -619,3 +619,115 @@ static enum cnuasir_exec_status exec_opv(struct cnuasir_cpu *c, uint32_t insn)
 /* Step and run                                                        */
 /* ------------------------------------------------------------------ */
 
+enum cnuasir_exec_status cnuasir_step(struct cnuasir_cpu *c)
+{
+	if (c->pc + 4 > c->text_size)
+		return CNUASIR_EXEC_ERR_PC;
+	if (c->pc & 3u)
+		return CNUASIR_EXEC_ERR_PC;
+
+	uint32_t insn = load_word(c->text + c->pc);
+	uint64_t next = c->pc + 4;
+	enum cnuasir_exec_status st;
+
+	/*
+	 * Every instruction in the subset is 32 bits wide, which the two
+	 * low bits being set encodes. A word failing this is either a
+	 * compressed instruction or data, and both are refused.
+	 *
+	 * This test is redundant today and kept deliberately. Every major
+	 * opcode in the switch below ends in 0b11, so a word with other
+	 * low bits already falls through to the default. Stating the rule
+	 * here rather than relying on that means adding a major opcode
+	 * cannot accidentally admit a 16-bit encoding. The test suite's
+	 * mutation of this line survives for exactly that reason.
+	 */
+	if ((insn & 3u) != 3u)
+		return CNUASIR_EXEC_ERR_ILLEGAL;
+
+	switch (OPCODE(insn)) {
+	case 0x37: /* lui */
+		set_x(c, RD(insn),
+		      (uint64_t)(int64_t)(int32_t)(insn & 0xFFFFF000u));
+		st = CNUASIR_EXEC_OK;
+		break;
+	case 0x6F: { /* jal */
+		uint64_t imm = (((insn >> 31) & 1u) << 20) |
+			       (((insn >> 12) & 0xFFu) << 12) |
+			       (((insn >> 20) & 1u) << 11) |
+			       (((insn >> 21) & 0x3FFu) << 1);
+		set_x(c, RD(insn), c->pc + 4);
+		next = c->pc + (uint64_t)sext(imm, 21);
+		st = CNUASIR_EXEC_OK;
+		break;
+	}
+	case 0x67: { /* jalr */
+		if (FUNCT3(insn) != 0) {
+			st = CNUASIR_EXEC_ERR_ILLEGAL;
+			break;
+		}
+		uint64_t t = get_x(c, RS1(insn)) +
+			     (uint64_t)sext(insn >> 20, 12);
+		set_x(c, RD(insn), c->pc + 4);
+		next = t & ~UINT64_C(1);
+		st = CNUASIR_EXEC_OK;
+		break;
+	}
+	case 0x63: st = exec_branch(c, insn, &next); break;
+	case 0x03: st = exec_load(c, insn);          break;
+	case 0x23: st = exec_store(c, insn);         break;
+	case 0x13: st = exec_op_imm(c, insn);        break;
+	case 0x33: st = exec_op(c, insn);            break;
+	case 0x53: st = exec_op_fp(c, insn);         break;
+	case 0x07: st = exec_load_fp(c, insn);       break;
+	case 0x27: st = exec_store_fp(c, insn);      break;
+	case 0x57: st = exec_opv(c, insn);           break;
+	default:   st = CNUASIR_EXEC_ERR_ILLEGAL;    break;
+	}
+
+	if (st != CNUASIR_EXEC_OK)
+		return st;
+
+	c->pc = next;
+	return CNUASIR_EXEC_OK;
+}
+
+void cnuasir_cpu_init(struct cnuasir_cpu *c, const void *text,
+		      uint64_t text_size, uint64_t step_limit)
+{
+	memset(c, 0, sizeof(*c));
+	c->text = (const uint8_t *)text;
+	c->text_size = text_size;
+	/*
+	 * The return address points one word past the end of the text, so
+	 * the ordinary `ret` that ends a compiled function lands exactly on
+	 * the termination condition. A kernel therefore needs no special
+	 * halt instruction and the subset needs no encoding for one.
+	 */
+	c->x[1] = text_size;
+	c->step_limit = step_limit ? step_limit : CNUASIR_DEFAULT_STEP_LIMIT;
+}
+
+enum cnuasir_exec_status cnuasir_run(struct cnuasir_cpu *c)
+{
+	while (c->pc != c->text_size) {
+		if (++c->steps > c->step_limit)
+			return CNUASIR_EXEC_ERR_STEP_LIMIT;
+		enum cnuasir_exec_status st = cnuasir_step(c);
+		if (st != CNUASIR_EXEC_OK)
+			return st;
+	}
+	return CNUASIR_EXEC_OK;
+}
+
+const char *cnuasir_exec_status_str(enum cnuasir_exec_status st)
+{
+	switch (st) {
+	case CNUASIR_EXEC_OK:             return "ok";
+	case CNUASIR_EXEC_ERR_ILLEGAL:    return "illegal instruction";
+	case CNUASIR_EXEC_ERR_PC:         return "program counter out of range";
+	case CNUASIR_EXEC_ERR_VTYPE:      return "unsupported vtype";
+	case CNUASIR_EXEC_ERR_STEP_LIMIT: return "step limit exceeded";
+	}
+	return "unknown";
+}
