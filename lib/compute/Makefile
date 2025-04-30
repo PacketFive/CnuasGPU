@@ -27,6 +27,13 @@ COMMON_CFLAGS := $(CFLAGS)
 SCALAR_CFLAGS := $(COMMON_CFLAGS)
 LOADER_CFLAGS := $(COMMON_CFLAGS)
 
+# The interpreter is the one backend whose speed comes from the compiler
+# rather than from intrinsics, so it is built at the same -O as the rest
+# and carries no ISA flags of its own: it must run wherever it is built.
+CNUASIR_CFLAGS := $(COMMON_CFLAGS)
+CNUASIR_OBJS   := cnuasir/interp.o cnuasir/kernels.o \
+                  cnuasir/cnuasir_backend.o cnuasir/cnuasir_object.o
+
 ifeq ($(ARCH),x86_64)
   AVX2_CFLAGS   := $(COMMON_CFLAGS) -mavx2 -mfma -fopenmp
   AVX2_OBJS     := x86_avx2/x86_avx2.o
@@ -40,6 +47,7 @@ endif
 OBJS := scalar/scalar.o \
         $(AVX2_OBJS) \
         $(AVX512_OBJS) \
+        $(CNUASIR_OBJS) \
         loader/loader.o
 
 TARGET := libcnuas_compute.a
@@ -70,9 +78,10 @@ BACKENDDIR ?= $(LIBDIR)/cnuas
 SO_CFLAGS := -DCNUAS_COMPUTE_SHARED
 
 ifeq ($(ARCH),x86_64)
-  BACKEND_SOS := libcnuasrt-scalar.so libcnuasrt-avx2.so libcnuasrt-avx512.so
+  BACKEND_SOS := libcnuasrt-scalar.so libcnuasrt-avx2.so libcnuasrt-avx512.so \
+                 libcnuasrt-cnuasir.so
 else
-  BACKEND_SOS := libcnuasrt-scalar.so
+  BACKEND_SOS := libcnuasrt-scalar.so libcnuasrt-cnuasir.so
 endif
 
 all: $(TARGET) $(LOADER_AR) $(BACKEND_SOS)
@@ -95,6 +104,39 @@ x86_avx512/x86_avx512.o: x86_avx512/x86_avx512.c common/cnuas_compute_ops.h
 loader/loader.o: loader/loader.c common/cnuas_compute_ops.h
 	$(CC) $(LOADER_CFLAGS) -c -o $@ $<
 
+# The interpreter links the object parser from lib/cnuasir. It is
+# compiled here rather than linked from libcnuasir.a so that the backend
+# shared object stays self contained: a backend is dlopen()ed by name and
+# has no chance to pull in a static archive at that point.
+CNUASIR_DEPS := cnuasir/interp.h cnuasir/state.h cnuasir/encode.h \
+                cnuasir/kernels.h ../cnuasir/cnuasir.h
+
+cnuasir/interp.o: cnuasir/interp.c $(CNUASIR_DEPS)
+	$(CC) $(CNUASIR_CFLAGS) -c -o $@ $<
+
+cnuasir/kernels.o: cnuasir/kernels.c $(CNUASIR_DEPS)
+	$(CC) $(CNUASIR_CFLAGS) -c -o $@ $<
+
+cnuasir/cnuasir_backend.o: cnuasir/cnuasir_backend.c $(CNUASIR_DEPS) \
+                           common/cnuas_compute_ops.h
+	$(CC) $(CNUASIR_CFLAGS) -c -o $@ $<
+
+cnuasir/cnuasir_object.o: ../cnuasir/cnuasir_object.c ../cnuasir/cnuasir.h
+	$(CC) $(CNUASIR_CFLAGS) -c -o $@ $<
+
+cnuasir/interp.so.o: cnuasir/interp.c $(CNUASIR_DEPS)
+	$(CC) $(CNUASIR_CFLAGS) $(SO_CFLAGS) -c -o $@ $<
+
+cnuasir/kernels.so.o: cnuasir/kernels.c $(CNUASIR_DEPS)
+	$(CC) $(CNUASIR_CFLAGS) $(SO_CFLAGS) -c -o $@ $<
+
+cnuasir/cnuasir_backend.so.o: cnuasir/cnuasir_backend.c $(CNUASIR_DEPS) \
+                              common/cnuas_compute_ops.h
+	$(CC) $(CNUASIR_CFLAGS) $(SO_CFLAGS) -c -o $@ $<
+
+cnuasir/cnuasir_object.so.o: ../cnuasir/cnuasir_object.c ../cnuasir/cnuasir.h
+	$(CC) $(CNUASIR_CFLAGS) $(SO_CFLAGS) -c -o $@ $<
+
 scalar/scalar.so.o: scalar/scalar.c common/cnuas_compute_ops.h
 	$(CC) $(SCALAR_CFLAGS) $(SO_CFLAGS) -c -o $@ $<
 
@@ -113,12 +155,19 @@ libcnuasrt-avx2.so: x86_avx2/x86_avx2.so.o
 libcnuasrt-avx512.so: x86_avx512/x86_avx512.so.o
 	$(CC) $(AVX512_CFLAGS) -shared -o $@ $< $(LDFLAGS) -lm
 
+CNUASIR_SO_OBJS := cnuasir/interp.so.o cnuasir/kernels.so.o \
+                   cnuasir/cnuasir_backend.so.o cnuasir/cnuasir_object.so.o
+
+libcnuasrt-cnuasir.so: $(CNUASIR_SO_OBJS)
+	$(CC) $(CNUASIR_CFLAGS) -shared -o $@ $^ $(LDFLAGS) -lm -lpthread
+
 install: all
 	install -d $(DESTDIR)$(BACKENDDIR)
 	install -m 0755 $(BACKEND_SOS) $(DESTDIR)$(BACKENDDIR)/
 
 clean:
 	rm -f $(OBJS) $(TARGET) $(LOADER_AR) $(BACKEND_SOS) \
-	      scalar/scalar.so.o x86_avx2/x86_avx2.so.o x86_avx512/x86_avx512.so.o
+	      scalar/scalar.so.o x86_avx2/x86_avx2.so.o \
+	      x86_avx512/x86_avx512.so.o $(CNUASIR_SO_OBJS)
 
 .PHONY: all clean install

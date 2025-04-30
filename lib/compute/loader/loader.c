@@ -77,6 +77,7 @@
  * to NULL and the loader is purely dlopen-driven.
  */
 extern struct cnuas_compute_ops cnuas_backend_scalar __attribute__((weak));
+extern struct cnuas_compute_ops cnuas_backend_cnuasir __attribute__((weak));
 #if defined(__x86_64__)
 extern struct cnuas_compute_ops cnuas_backend_x86_avx2 __attribute__((weak));
 extern struct cnuas_compute_ops cnuas_backend_x86_avx512 __attribute__((weak));
@@ -96,6 +97,13 @@ static const char *const g_candidates[] = {
 	"rvv",
 #endif
 	"scalar",
+	/*
+	 * Last, and never selected on merit: the interpreter's probe()
+	 * returns false unless it was asked for by name. It is listed so
+	 * that CNUAS_COMPUTE_BACKEND=cnuasir and CNUAS_COMPUTE_LIST can
+	 * find it, not so that it can win.
+	 */
+	"cnuasir",
 	NULL
 };
 
@@ -272,6 +280,8 @@ static void discover(void)
 #endif
 	if (&cnuas_backend_scalar)
 		add(&cnuas_backend_scalar, "(built-in)");
+	if (&cnuas_backend_cnuasir)
+		add(&cnuas_backend_cnuasir, "(built-in)");
 }
 
 static const struct cnuas_compute_ops *find_by_name(const char *name)
