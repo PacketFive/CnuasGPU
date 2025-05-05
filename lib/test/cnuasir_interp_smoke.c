@@ -258,3 +258,200 @@ static int check_encoder_against_assembler(void)
  * instructions under test, and the caller gets the initialised state so
  * it can place arguments before running.
  */
+static void load_text(struct cnuasir_cpu *c, uint8_t *text, size_t cap,
+		      const uint32_t *w, unsigned n)
+{
+	uint32_t r = cnir_ret();
+
+	if ((n + 1) * 4u > cap) {
+		printf("  FAIL test program does not fit\n");
+		g_fail++;
+		n = 0;
+	}
+	for (unsigned i = 0; i <= n; i++) {
+		uint32_t v = (i == n) ? r : w[i];
+
+		text[i * 4 + 0] = (uint8_t)v;
+		text[i * 4 + 1] = (uint8_t)(v >> 8);
+		text[i * 4 + 2] = (uint8_t)(v >> 16);
+		text[i * 4 + 3] = (uint8_t)(v >> 24);
+	}
+	cnuasir_cpu_init(c, text, (n + 1) * 4u, 0);
+}
+
+#define LOAD(cpu, words) \
+	load_text(&(cpu), text, sizeof(text), (words), \
+		  (unsigned)(sizeof(words) / sizeof((words)[0])))
+
+/* Lay out and run, for cases that need no arguments. */
+#define RUN(cpu, words) (LOAD(cpu, words), cnuasir_run(&(cpu)))
+
+static void check_scalar_integer(void)
+{
+	uint8_t text[512];
+	struct cnuasir_cpu c;
+
+	{
+		const uint32_t w[] = {
+			cnir_addi(5, 0, 100),
+			cnir_addi(6, 0, -7),
+			cnir_add(7, 5, 6),
+			cnir_sub(8, 5, 6),
+			cnir_mul(9, 5, 6),
+			cnir_div(11, 5, 6),
+		};
+		CHECK(RUN(c, w) == CNUASIR_EXEC_OK, "integer block failed");
+		CHECK(c.x[7] == 93, "add wrong");
+		CHECK(c.x[8] == 107, "sub wrong");
+		CHECK((int64_t)c.x[9] == -700, "mul wrong");
+		CHECK((int64_t)c.x[11] == -14, "div truncates toward zero");
+	}
+
+	{
+		/* x0 discards writes and reads as zero. Worth its own case:
+		 * an interpreter that stores to x[0] passes every other test
+		 * here and then breaks the first kernel that uses x0 as a
+		 * source of zero. */
+		const uint32_t w[] = {
+			cnir_addi(0, 0, 42),
+			cnir_addi(5, 0, 1),
+			cnir_add(6, 0, 5),
+		};
+		CHECK(RUN(c, w) == CNUASIR_EXEC_OK, "x0 block failed");
+		CHECK(c.x[0] == 0, "x0 accepted a write");
+		CHECK(c.x[6] == 1, "x0 did not read as zero");
+	}
+
+	{
+		/* Division corner cases RISC-V defines and C does not. */
+		const uint32_t w[] = {
+			cnir_addi(5, 0, 7),
+			cnir_div(6, 5, 0),
+		};
+		CHECK(RUN(c, w) == CNUASIR_EXEC_OK, "div by zero block failed");
+		CHECK(c.x[6] == UINT64_MAX, "div by zero must give all ones");
+	}
+
+	{
+		const uint32_t w[] = {
+			cnir_lui(5, 0x00010),
+			cnir_slli(6, 5, 4),
+			cnir_srli(7, 5, 16),
+		};
+		CHECK(RUN(c, w) == CNUASIR_EXEC_OK, "shift block failed");
+		CHECK(c.x[5] == 0x10000u, "lui wrong");
+		CHECK(c.x[6] == 0x100000u, "slli wrong");
+		CHECK(c.x[7] == 1, "srli wrong");
+	}
+
+	{
+		/* lui sign extends from bit 31 on RV64. */
+		const uint32_t w[] = { cnir_lui(5, 0x80000) };
+		CHECK(RUN(c, w) == CNUASIR_EXEC_OK, "lui sign block failed");
+		CHECK((int64_t)c.x[5] == INT64_C(-2147483648),
+		      "lui did not sign extend");
+	}
+}
+
+static void check_branches(void)
+{
+	uint8_t text[512];
+	struct cnuasir_cpu c;
+
+	/* A counted loop: x5 = 5, decrement to zero, count iterations in
+	 * x6. Exercises bne and a negative displacement together, which is
+	 * the combination the kernels depend on. */
+	const uint32_t w[] = {
+		cnir_addi(5, 0, 5),
+		cnir_addi(6, 0, 0),
+		/* loop: */
+		cnir_addi(5, 5, -1),
+		cnir_addi(6, 6, 1),
+		cnir_bne(5, 0, -8),
+	};
+	CHECK(RUN(c, w) == CNUASIR_EXEC_OK, "loop failed");
+	CHECK(c.x[6] == 5, "loop ran the wrong number of times");
+
+	const uint32_t w2[] = {
+		cnir_addi(5, 0, -1),
+		cnir_addi(6, 0, 1),
+		cnir_addi(7, 0, 0),
+		cnir_blt(5, 6, 8),      /* taken, skips the next word */
+		cnir_addi(7, 0, 99),
+		cnir_addi(8, 0, 0),
+		cnir_bge(5, 6, 8),      /* not taken: -1 >= 1 is false */
+		cnir_addi(8, 0, 7),
+	};
+	CHECK(RUN(c, w2) == CNUASIR_EXEC_OK, "signed branch block failed");
+	CHECK(c.x[7] == 0, "blt compared unsigned");
+	CHECK(c.x[8] == 7, "bge compared unsigned");
+}
+
+static void check_memory(void)
+{
+	uint8_t text[512];
+	struct cnuasir_cpu c;
+	int32_t buf[4] = { -1, 2, 3, 4 };
+	float fbuf[2] = { 1.5f, 0.0f };
+
+	{
+		const uint32_t w[] = {
+			cnir_lw(6, 0, 10),      /* buf[0], negative */
+			cnir_lw(7, 8, 10),      /* buf[2] */
+			cnir_addi(8, 0, 55),
+			cnir_sw(8, 12, 10),     /* buf[3] = 55 */
+		};
+		LOAD(c, w);
+		c.x[10] = (uint64_t)(uintptr_t)buf;
+		CHECK(cnuasir_run(&c) == CNUASIR_EXEC_OK, "lw/sw block failed");
+		CHECK((int64_t)c.x[6] == -1, "lw did not sign extend");
+		CHECK(c.x[7] == 3, "lw offset wrong");
+		CHECK(buf[3] == 55, "sw wrong");
+	}
+
+	{
+		const uint32_t w[] = {
+			cnir_flw(1, 0, 10),
+			cnir_fadd_s(2, 1, 1),
+			cnir_fsw(2, 4, 10),
+		};
+		LOAD(c, w);
+		c.x[10] = (uint64_t)(uintptr_t)fbuf;
+		CHECK(cnuasir_run(&c) == CNUASIR_EXEC_OK, "flw/fsw failed");
+		CHECK(fbuf[1] == 3.0f, "fadd.s or fsw wrong");
+	}
+}
+
+static void check_float_convert(void)
+{
+	uint8_t text[512];
+	struct cnuasir_cpu c;
+
+	const uint32_t w[] = {
+		cnir_addi(5, 0, -3),
+		cnir_fcvt_s_w(1, 5),
+		cnir_fmul_s(2, 1, 1),
+		cnir_fcvt_w_s(6, 2, CNIR_RM_RTZ),
+	};
+	CHECK(RUN(c, w) == CNUASIR_EXEC_OK, "convert block failed");
+	CHECK(c.f[1].f == -3.0f, "fcvt.s.w wrong");
+	CHECK(c.f[2].f == 9.0f, "fmul.s wrong");
+	CHECK((int64_t)c.x[6] == 9, "fcvt.w.s wrong");
+
+	/* fcvt.w.s saturates rather than wrapping. Casting the same value
+	 * to int32_t in C would be undefined, which is exactly why the
+	 * interpreter must not do that. */
+	const uint32_t w2[] = {
+		cnir_lui(5, 0x4F000),           /* 0x4F000000 = 2.147484e9f */
+		cnir_addi(7, 0, 0),
+		cnir_sw(5, 0, 10),
+		cnir_flw(1, 0, 10),
+		cnir_fcvt_w_s(6, 1, CNIR_RM_RTZ),
+	};
+	uint32_t scratch = 0;
+	LOAD(c, w2);
+	c.x[10] = (uint64_t)(uintptr_t)&scratch;
+	CHECK(cnuasir_run(&c) == CNUASIR_EXEC_OK, "saturation block failed");
+	CHECK((int64_t)c.x[6] == INT32_MAX, "fcvt.w.s did not saturate");
+}
+
