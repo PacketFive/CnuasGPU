@@ -455,3 +455,217 @@ static void check_float_convert(void)
 	CHECK((int64_t)c.x[6] == INT32_MAX, "fcvt.w.s did not saturate");
 }
 
+static void check_vector(void)
+{
+	uint8_t text[512];
+	struct cnuasir_cpu c;
+	const unsigned VT = CNIR_VTYPE_E32M1_TA_MA;
+
+	{
+		/* vsetvli clamps the requested length to VLMAX and returns
+		 * what it granted. A kernel that assumed it got what it
+		 * asked for would run off the end of its buffer. */
+		const uint32_t w[] = {
+			cnir_addi(5, 0, 1000),
+			cnir_vsetvli(6, 5, VT),
+			cnir_addi(7, 0, 3),
+			cnir_vsetvli(8, 7, VT),
+			cnir_vsetvli(9, 0, VT),
+		};
+		CHECK(RUN(c, w) == CNUASIR_EXEC_OK, "vsetvli block failed");
+		CHECK(c.x[6] == CNUASIR_VLMAX, "vsetvli did not clamp to VLMAX");
+		CHECK(c.x[8] == 3, "vsetvli did not honour a short request");
+		CHECK(c.x[9] == CNUASIR_VLMAX, "vsetvli x0 did not give VLMAX");
+	}
+
+	{
+		/* SEW=64 is a legal RVV encoding outside the subset. It has
+		 * to be refused, not silently treated as SEW=32. */
+		const uint32_t w[] = { cnir_vsetvli(5, 0, 0xD8u) };
+		CHECK(RUN(c, w) == CNUASIR_EXEC_ERR_VTYPE,
+		      "SEW=64 was accepted");
+	}
+
+	{
+		/* LMUL=2 likewise: it would make each operand two registers
+		 * wide and silently halve the work done. */
+		const uint32_t w[] = { cnir_vsetvli(5, 0, 0xD1u) };
+		CHECK(RUN(c, w) == CNUASIR_EXEC_ERR_VTYPE,
+		      "LMUL=2 was accepted");
+	}
+
+	{
+		/* Tail undisturbed and mask undisturbed are outside the
+		 * subset. They are worth refusing rather than ignoring: a
+		 * program written for tu expects the interpreter to preserve
+		 * the tail of a destination it only partly writes, and an
+		 * interpreter that quietly ran it as ta would be wrong only
+		 * in the last few elements. */
+		const uint32_t w[] = { cnir_vsetvli(5, 0, 0x90u) };
+		CHECK(RUN(c, w) == CNUASIR_EXEC_ERR_VTYPE,
+		      "tail undisturbed was accepted");
+		const uint32_t w2[] = { cnir_vsetvli(5, 0, 0x50u) };
+		CHECK(RUN(c, w2) == CNUASIR_EXEC_ERR_VTYPE,
+		      "mask undisturbed was accepted");
+	}
+
+	{
+		float a[CNUASIR_VLMAX], b[CNUASIR_VLMAX], out[CNUASIR_VLMAX];
+		/* Chosen so that no lane has a[i] + b[i] equal to
+		 * a[i] * b[i]. With the obvious a[i] = i, b[i] = i/2 the
+		 * two coincide at i = 3, and a multiply implemented as an
+		 * add passes. */
+		for (unsigned i = 0; i < CNUASIR_VLMAX; i++) {
+			a[i] = (float)i + 1.0f;
+			b[i] = 0.25f * ((float)i + 3.0f);
+			out[i] = -1.0f;
+		}
+		const uint32_t w[] = {
+			cnir_vsetvli(5, 0, VT),
+			cnir_vle32(1, 10, CNIR_UNMASKED),
+			cnir_vle32(2, 11, CNIR_UNMASKED),
+			cnir_vfadd_vv(3, 1, 2),
+			cnir_vfmul_vv(4, 1, 2),
+			cnir_vfmacc_vv(3, 1, 2),
+			cnir_vse32(3, 12, CNIR_UNMASKED),
+		};
+		LOAD(c, w);
+		c.x[10] = (uint64_t)(uintptr_t)a;
+		c.x[11] = (uint64_t)(uintptr_t)b;
+		c.x[12] = (uint64_t)(uintptr_t)out;
+		CHECK(cnuasir_run(&c) == CNUASIR_EXEC_OK, "vector block failed");
+
+		int ok = 1;
+		for (unsigned i = 0; i < CNUASIR_VLMAX; i++) {
+			float want = (a[i] + b[i]) + a[i] * b[i];
+			if (out[i] != want)
+				ok = 0;
+		}
+		CHECK(ok, "vfadd.vv or vfmacc.vv wrong");
+
+		ok = 1;
+		for (unsigned i = 0; i < CNUASIR_VLMAX; i++)
+			if (c.v[4][i].f != a[i] * b[i])
+				ok = 0;
+		CHECK(ok, "vfmul.vv wrong");
+	}
+
+	{
+		/* Strided access with a negative stride, which is what a
+		 * reversed traversal needs and where a stride handled as
+		 * unsigned goes wrong. */
+		float src[4] = { 1.0f, 2.0f, 3.0f, 4.0f };
+		float dst[4] = { 0, 0, 0, 0 };
+		const uint32_t w[] = {
+			cnir_addi(5, 0, 4),
+			cnir_vsetvli(6, 5, VT),
+			cnir_addi(7, 0, -4),
+			cnir_vlse32(1, 10, 7, CNIR_UNMASKED),
+			cnir_vse32(1, 11, CNIR_UNMASKED),
+		};
+		LOAD(c, w);
+		c.x[10] = (uint64_t)(uintptr_t)&src[3];
+		c.x[11] = (uint64_t)(uintptr_t)dst;
+		CHECK(cnuasir_run(&c) == CNUASIR_EXEC_OK, "strided block failed");
+		CHECK(dst[0] == 4.0f && dst[1] == 3.0f && dst[2] == 2.0f &&
+		      dst[3] == 1.0f, "vlse32.v with a negative stride wrong");
+	}
+
+	{
+		/* Masks: compare, then merge under the mask it produced. */
+		float a[4] = { 1.0f, 5.0f, 2.0f, 9.0f };
+		float b[4] = { 3.0f, 3.0f, 3.0f, 3.0f };
+		float dst[4] = { 0, 0, 0, 0 };
+		const uint32_t w[] = {
+			cnir_addi(5, 0, 4),
+			cnir_vsetvli(6, 5, VT),
+			cnir_vle32(1, 10, CNIR_UNMASKED),
+			cnir_vle32(2, 11, CNIR_UNMASKED),
+			cnir_vmflt_vv(0, 1, 2),          /* v0 = a < b */
+			cnir_vmerge_vvm(3, 2, 1),        /* pick a where set */
+			cnir_vse32(3, 12, CNIR_UNMASKED),
+		};
+		LOAD(c, w);
+		c.x[10] = (uint64_t)(uintptr_t)a;
+		c.x[11] = (uint64_t)(uintptr_t)b;
+		c.x[12] = (uint64_t)(uintptr_t)dst;
+		CHECK(cnuasir_run(&c) == CNUASIR_EXEC_OK, "mask block failed");
+		CHECK(dst[0] == 1.0f && dst[1] == 3.0f && dst[2] == 2.0f &&
+		      dst[3] == 3.0f, "vmflt.vv or vmerge.vvm wrong");
+	}
+
+	{
+		/* Reduction, including its scalar seed. */
+		float a[4] = { 1.0f, 2.0f, 3.0f, 4.0f };
+		float out = -1.0f;
+		const uint32_t w[] = {
+			cnir_addi(5, 0, 4),
+			cnir_vsetvli(6, 5, VT),
+			cnir_vle32(1, 10, CNIR_UNMASKED),
+			cnir_addi(7, 0, 100),
+			cnir_fcvt_s_w(1, 7),
+			cnir_vfmv_v_f(2, 1),             /* seed = 100 */
+			cnir_vfredusum_vs(3, 1, 2),
+			cnir_vfmv_f_s(4, 3),
+			cnir_fsw(4, 0, 11),
+		};
+		LOAD(c, w);
+		c.x[10] = (uint64_t)(uintptr_t)a;
+		c.x[11] = (uint64_t)(uintptr_t)&out;
+		CHECK(cnuasir_run(&c) == CNUASIR_EXEC_OK, "reduce block failed");
+		CHECK(out == 110.0f, "vfredusum.vs ignored its scalar seed");
+	}
+
+	{
+		/* Integer vector arithmetic and the splat forms. */
+		int32_t a[4] = { 1, 2, 3, 4 };
+		int32_t dst[4] = { 0, 0, 0, 0 };
+		const uint32_t w[] = {
+			cnir_addi(5, 0, 4),
+			cnir_vsetvli(6, 5, VT),
+			cnir_vle32(1, 10, CNIR_UNMASKED),
+			cnir_addi(7, 0, 10),
+			cnir_vmv_v_x(2, 7),
+			cnir_vadd_vv(3, 1, 2),
+			cnir_vmul_vx(4, 3, 7),
+			cnir_vse32(4, 11, CNIR_UNMASKED),
+			cnir_vmv_x_s(8, 4),
+		};
+		LOAD(c, w);
+		c.x[10] = (uint64_t)(uintptr_t)a;
+		c.x[11] = (uint64_t)(uintptr_t)dst;
+		CHECK(cnuasir_run(&c) == CNUASIR_EXEC_OK, "int vector failed");
+		CHECK(dst[0] == 110 && dst[3] == 140, "vadd.vv or vmul.vx wrong");
+		CHECK((int64_t)c.x[8] == 110, "vmv.x.s wrong");
+	}
+
+	{
+		/* Elements beyond vl must not be written. A kernel relies on
+		 * this when its last iteration is short. */
+		float a[CNUASIR_VLMAX];
+		for (unsigned i = 0; i < CNUASIR_VLMAX; i++)
+			a[i] = 7.0f;
+		const uint32_t w[] = {
+			cnir_vsetvli(5, 0, VT),
+			cnir_addi(6, 0, 100),
+			cnir_fcvt_s_w(1, 6),
+			cnir_vfmv_v_f(2, 1),             /* all lanes = 100 */
+			cnir_addi(7, 0, 2),
+			cnir_vsetvli(8, 7, VT),          /* vl = 2 */
+			cnir_vle32(3, 10, CNIR_UNMASKED),
+			cnir_vfadd_vv(2, 3, 3),          /* writes 2 lanes */
+		};
+		LOAD(c, w);
+		c.x[10] = (uint64_t)(uintptr_t)a;
+		CHECK(cnuasir_run(&c) == CNUASIR_EXEC_OK, "tail block failed");
+		CHECK(c.v[2][0].f == 14.0f && c.v[2][1].f == 14.0f,
+		      "active lanes not written");
+		CHECK(c.v[2][2].f == 100.0f,
+		      "an element past vl was overwritten");
+	}
+}
+
+/* ------------------------------------------------------------------ */
+/* Group 3: the shipped kernels against a C reference                  */
+/* ------------------------------------------------------------------ */
+
