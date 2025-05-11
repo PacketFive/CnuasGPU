@@ -669,3 +669,229 @@ static void check_vector(void)
 /* Group 3: the shipped kernels against a C reference                  */
 /* ------------------------------------------------------------------ */
 
+static uint64_t p(const void *x) { return (uint64_t)(uintptr_t)x; }
+
+/*
+ * The kernels are executed through the interpreter directly rather than
+ * through the backend's shared object, so that a failure here is a
+ * failure of the kernel or the interpreter and not of backend selection,
+ * which compute_so_smoke already covers.
+ */
+static enum cnuasir_exec_status run_kernel_direct(enum cnuasir_kernel_id id,
+						  const uint64_t *args,
+						  size_t n_args)
+{
+	const struct cnuasir_kernel *k = cnuasir_kernel(id);
+	struct cnuasir_header hdr;
+	struct cnuasir_cpu cpu;
+
+	if (!k)
+		return CNUASIR_EXEC_ERR_ILLEGAL;
+	if (cnuasir_parse(k->obj, k->size, &hdr) != CNUASIR_OK)
+		return CNUASIR_EXEC_ERR_ILLEGAL;
+
+	cnuasir_cpu_init(&cpu, cnuasir_text(k->obj, k->size), hdr.text_size, 0);
+
+	/*
+	 * Poison every register the calling convention does not define.
+	 * cnuasir_cpu_init zeroes the whole machine, which is convenient
+	 * and also hides a class of kernel bug: a kernel that forgets to
+	 * initialise its accumulator works perfectly on a zeroed machine
+	 * and fails on a real device, or on the second call in a process
+	 * that reuses state. Poisoning makes that bug fail here instead.
+	 */
+	for (unsigned r = 5; r < CNUASIR_NREG; r++)
+		cpu.x[r] = UINT64_C(0xDEADBEEFDEADBEEF);
+	for (unsigned r = 0; r < CNUASIR_NREG; r++) {
+		cpu.f[r].u = 0x7FC00000u;                /* quiet NaN */
+		for (unsigned e = 0; e < CNUASIR_VLMAX; e++)
+			cpu.v[r][e].u = 0x7FC00000u;
+	}
+
+	for (size_t i = 0; i < n_args; i++)
+		cpu.x[10 + i] = args[i];
+	return cnuasir_run(&cpu);
+}
+
+static void check_kernels_valid(void)
+{
+	for (int i = 0; i < CNUASIR_KERNEL_COUNT; i++) {
+		const struct cnuasir_kernel *k =
+			cnuasir_kernel((enum cnuasir_kernel_id)i);
+		char msg[128];
+
+		snprintf(msg, sizeof(msg), "kernel %d not built", i);
+		CHECK(k != NULL, msg);
+		if (!k)
+			continue;
+
+		/* The shipped kernels must pass the same header validation
+		 * that a caller's program does. Anything else would mean the
+		 * backend trusts its own output more than its input. */
+		snprintf(msg, sizeof(msg), "kernel %d fails cnuasir_parse", i);
+		CHECK(cnuasir_parse(k->obj, k->size, NULL) == CNUASIR_OK, msg);
+	}
+}
+
+static void check_vector_kernels(void)
+{
+	static const size_t sizes[] = { 0, 1, 5, CNUASIR_VLMAX,
+					CNUASIR_VLMAX + 1, 1031 };
+
+	for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++) {
+		size_t n = sizes[s];
+		size_t alloc = n ? n : 1;
+		float *a = malloc(alloc * sizeof(float));
+		float *b = malloc(alloc * sizeof(float));
+		float *out = malloc(alloc * sizeof(float));
+		char msg[128];
+
+		if (!a || !b || !out) {
+			CHECK(0, "allocation failed");
+			free(a); free(b); free(out);
+			return;
+		}
+
+		for (size_t i = 0; i < n; i++) {
+			a[i] = (float)((int)(i % 17) - 8) * 0.25f;
+			b[i] = (float)((int)(i % 11) - 5) * 0.5f;
+			out[i] = -12345.0f;
+		}
+
+		const uint64_t add_args[4] = { p(out), p(a), p(b), n };
+		snprintf(msg, sizeof(msg), "vector_add failed at n=%zu", n);
+		CHECK(run_kernel_direct(CNUASIR_KERNEL_VECTOR_ADD,
+					add_args, 4) == CNUASIR_EXEC_OK, msg);
+		int ok = 1;
+		for (size_t i = 0; i < n; i++)
+			if (out[i] != a[i] + b[i])
+				ok = 0;
+		snprintf(msg, sizeof(msg), "vector_add wrong at n=%zu", n);
+		CHECK(ok, msg);
+
+		float alpha = 2.5f;
+		for (size_t i = 0; i < n; i++)
+			out[i] = -12345.0f;
+		const uint64_t sc_args[4] = { p(out), p(a), p(&alpha), n };
+		snprintf(msg, sizeof(msg), "vector_scale failed at n=%zu", n);
+		CHECK(run_kernel_direct(CNUASIR_KERNEL_VECTOR_SCALE,
+					sc_args, 4) == CNUASIR_EXEC_OK, msg);
+		ok = 1;
+		for (size_t i = 0; i < n; i++)
+			if (out[i] != alpha * a[i])
+				ok = 0;
+		snprintf(msg, sizeof(msg), "vector_scale wrong at n=%zu", n);
+		CHECK(ok, msg);
+
+		float dot = -12345.0f;
+		const uint64_t dot_args[4] = { p(a), p(b), n, p(&dot) };
+		snprintf(msg, sizeof(msg), "vector_dot failed at n=%zu", n);
+		CHECK(run_kernel_direct(CNUASIR_KERNEL_VECTOR_DOT,
+					dot_args, 4) == CNUASIR_EXEC_OK, msg);
+		double ref = 0.0;
+		for (size_t i = 0; i < n; i++)
+			ref += (double)a[i] * (double)b[i];
+		snprintf(msg, sizeof(msg), "vector_dot wrong at n=%zu", n);
+		CHECK(close_enough(dot, (float)ref, 1e-4f, 1e-5f), msg);
+
+		free(a); free(b); free(out);
+	}
+}
+
+static void check_sgemm_kernel(void)
+{
+	/* Deliberately not square, and with leading dimensions larger than
+	 * the extents, so a kernel that confuses a stride with a count
+	 * fails here rather than silently on the caller's data. */
+	const int M = 5, N = 19, K = 7;
+	const int lda = K + 3, ldb = N + 2, ldc = N + 4;
+
+	float *A = malloc((size_t)M * lda * sizeof(float));
+	float *B = malloc((size_t)K * ldb * sizeof(float));
+	float *C = malloc((size_t)M * ldc * sizeof(float));
+	float *ref = malloc((size_t)M * ldc * sizeof(float));
+
+	if (!A || !B || !C || !ref) {
+		CHECK(0, "allocation failed");
+		goto out;
+	}
+
+	for (int i = 0; i < M * lda; i++)
+		A[i] = (float)((i % 13) - 6) * 0.5f;
+	for (int i = 0; i < K * ldb; i++)
+		B[i] = (float)((i % 9) - 4) * 0.25f;
+	for (int i = 0; i < M * ldc; i++)
+		C[i] = ref[i] = (float)((i % 7) - 3);
+
+	const float alpha = 1.5f, beta = -0.75f;
+
+	for (int i = 0; i < M; i++)
+		for (int j = 0; j < N; j++) {
+			double acc = 0.0;
+			for (int k = 0; k < K; k++)
+				acc += (double)A[i * lda + k] *
+				       (double)B[k * ldb + j];
+			ref[i * ldc + j] = alpha * (float)acc +
+					   beta * ref[i * ldc + j];
+		}
+
+	float a = alpha, bt = beta;
+	const uint64_t args[12] = {
+		(uint64_t)M, (uint64_t)N, (uint64_t)K, p(&a),
+		p(A), (uint64_t)lda, p(B), (uint64_t)ldb,
+		p(&bt), p(C), (uint64_t)ldc, 0,
+	};
+	CHECK(run_kernel_direct(CNUASIR_KERNEL_SGEMM, args, 12) ==
+	      CNUASIR_EXEC_OK, "sgemm kernel failed");
+
+	int ok = 1, padded = 1;
+	for (int i = 0; i < M; i++) {
+		for (int j = 0; j < N; j++)
+			if (!close_enough(C[i * ldc + j], ref[i * ldc + j],
+					  1e-4f, 1e-5f))
+				ok = 0;
+		/* The columns between N and ldc belong to the caller and
+		 * must be untouched. */
+		for (int j = N; j < ldc; j++)
+			if (C[i * ldc + j] != ref[i * ldc + j])
+				padded = 0;
+	}
+	CHECK(ok, "sgemm kernel wrong");
+	CHECK(padded, "sgemm wrote past column N into the row padding");
+
+	/* beta == 0 must ignore C entirely rather than multiply it, so a C
+	 * holding a NaN still gives a finite answer. */
+	for (int i = 0; i < M * ldc; i++)
+		C[i] = NAN;
+	float zero = 0.0f;
+	const uint64_t args0[12] = {
+		(uint64_t)M, (uint64_t)N, (uint64_t)K, p(&a),
+		p(A), (uint64_t)lda, p(B), (uint64_t)ldb,
+		p(&zero), p(C), (uint64_t)ldc, 1,
+	};
+	CHECK(run_kernel_direct(CNUASIR_KERNEL_SGEMM, args0, 12) ==
+	      CNUASIR_EXEC_OK, "sgemm with beta zero failed");
+	int finite = 1;
+	for (int i = 0; i < M; i++)
+		for (int j = 0; j < N; j++)
+			if (isnan(C[i * ldc + j]))
+				finite = 0;
+	CHECK(finite, "beta zero multiplied C instead of ignoring it");
+
+	/* A zero extent must do nothing at all, not loop forever. */
+	const uint64_t args_empty[12] = {
+		0, (uint64_t)N, (uint64_t)K, p(&a),
+		p(A), (uint64_t)lda, p(B), (uint64_t)ldb,
+		p(&bt), p(C), (uint64_t)ldc, 1,
+	};
+	CHECK(run_kernel_direct(CNUASIR_KERNEL_SGEMM, args_empty, 12) ==
+	      CNUASIR_EXEC_OK, "sgemm with M zero failed");
+
+out:
+	free(A); free(B); free(C); free(ref);
+}
+
+/* ------------------------------------------------------------------ */
+/* Group 4: bad programs                                               */
+/* ------------------------------------------------------------------ */
+
