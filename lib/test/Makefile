@@ -6,7 +6,8 @@ LIBS    := -lcnuasrt -lcnuasdev
 
 all: cnuasrt_smoke multi_gpu_smoke compute_smoke sgemm_smoke compute_backend_smoke \
      compute_so_smoke cnuasir_object_smoke cnuasblas_smoke \
-     cnuasblas_host_smoke cnuaslink_frame_smoke cnuasccl_smoke
+     cnuasblas_host_smoke cnuaslink_frame_smoke cnuasccl_smoke \
+     cnuasir_interp_smoke cnuasrt_module_smoke
 
 cnuasrt_smoke: cnuasrt_smoke.c
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $< $(LIBS)
@@ -30,6 +31,20 @@ cnuaslink_frame_smoke: cnuaslink_frame_smoke.c ../libcnuasdev/cnuaslink_frame.c
 cnuasccl_smoke: cnuasccl_smoke.c ../libcnuasccl/cnuasccl_bootstrap.c \
                 ../libcnuasccl/cnuasccl_coll.c
 	$(CC) $(CFLAGS) -o $@ $^ -lpthread -lm
+
+# CnuasIR interpreter and the kernels the interpreting backend ships.
+# Compiles the interpreter sources directly rather than dlopen()ing
+# libcnuasrt-cnuasir.so, so that a failure is attributable to the
+# interpreter and not to backend selection, which compute_so_smoke
+# already covers. -lpthread for the kernels' one time construction.
+cnuasir_interp_smoke: cnuasir_interp_smoke.c ../compute/cnuasir/interp.c \
+                      ../compute/cnuasir/kernels.c ../cnuasir/cnuasir_object.c
+	$(CC) $(CFLAGS) -o $@ $^ -lm -lpthread
+
+# Kernel module and launch API. Links the runtime, but needs no device:
+# every path it covers is one that returns before a device is touched.
+cnuasrt_module_smoke: cnuasrt_module_smoke.c
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $< $(LIBS)
 
 multi_gpu_smoke: multi_gpu_smoke.c
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $< $(LIBS)
@@ -87,7 +102,8 @@ compute_so_smoke: compute_so_smoke.c
 # skip, which is how a test reports that its gate is absent rather than
 # that it failed; nothing here should normally use it.
 HOST_TESTS := compute_backend_smoke compute_so_smoke cnuasir_object_smoke \
-              cnuasblas_host_smoke cnuaslink_frame_smoke cnuasccl_smoke
+              cnuasblas_host_smoke cnuaslink_frame_smoke cnuasccl_smoke \
+              cnuasir_interp_smoke cnuasrt_module_smoke
 
 check: $(HOST_TESTS)
 	@fail=0; skip=0; \
@@ -107,6 +123,7 @@ check: $(HOST_TESTS)
 clean:
 	rm -f cnuasrt_smoke multi_gpu_smoke compute_smoke sgemm_smoke compute_backend_smoke \
 	      compute_so_smoke cnuasir_object_smoke cnuasblas_smoke \
-	      cnuasblas_host_smoke cnuaslink_frame_smoke cnuasccl_smoke
+	      cnuasblas_host_smoke cnuaslink_frame_smoke cnuasccl_smoke \
+	      cnuasir_interp_smoke cnuasrt_module_smoke
 
 .PHONY: all check clean

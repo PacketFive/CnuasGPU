@@ -895,3 +895,75 @@ out:
 /* Group 4: bad programs                                               */
 /* ------------------------------------------------------------------ */
 
+static void check_refusals(void)
+{
+	uint8_t text[512];
+	struct cnuasir_cpu c;
+
+	{
+		/* An unconditional branch to itself. Without a budget this
+		 * would hang the caller's thread, which is the failure mode
+		 * a compute backend must never have. */
+		const uint32_t w[] = { cnir_jal(CNIR_X0, 0) };
+		LOAD(c, w);
+		c.step_limit = 10000;
+		CHECK(cnuasir_run(&c) == CNUASIR_EXEC_ERR_STEP_LIMIT,
+		      "an endless loop was not stopped");
+	}
+
+	{
+		/* ecall: a real RV64 instruction, deliberately outside the
+		 * subset. Refusing it is what keeps the interpreter from
+		 * acquiring a system call interface by accident. */
+		const uint32_t w[] = { 0x00000073u };
+		CHECK(RUN(c, w) == CNUASIR_EXEC_ERR_ILLEGAL,
+		      "ecall was not refused");
+	}
+
+	{
+		/* A compressed instruction. The C extension is out of scope
+		 * and its 16-bit width would desynchronise the decoder. */
+		const uint32_t w[] = { 0x00000001u };
+		CHECK(RUN(c, w) == CNUASIR_EXEC_ERR_ILLEGAL,
+		      "a compressed instruction was not refused");
+	}
+
+	{
+		/* A branch that leaves the text. */
+		const uint32_t w[] = { cnir_bne(0, 0, 0), cnir_jal(CNIR_X0, 400) };
+		CHECK(RUN(c, w) == CNUASIR_EXEC_ERR_PC,
+		      "a jump outside the text was not caught");
+	}
+
+	{
+		/* Indexed loads are gather, explicitly out of the subset. */
+		const uint32_t w[] = {
+			cnir_i(0x07, 1, 6, 10, 0) | (UINT32_C(1) << 25) |
+				(UINT32_C(3) << 26),
+		};
+		CHECK(RUN(c, w) == CNUASIR_EXEC_ERR_ILLEGAL,
+		      "an indexed load was not refused");
+	}
+}
+
+/* ------------------------------------------------------------------ */
+
+int main(void)
+{
+	printf("CnuasIR interpreter smoke test\n");
+
+	int ran_toolchain = check_encoder_against_assembler();
+	check_scalar_integer();
+	check_branches();
+	check_memory();
+	check_float_convert();
+	check_vector();
+	check_kernels_valid();
+	check_vector_kernels();
+	check_sgemm_kernel();
+	check_refusals();
+
+	printf("\n%d checks, %d failures%s\n", g_checks, g_fail,
+	       ran_toolchain ? "" : " (encoder cross-check skipped)");
+	return g_fail ? 1 : 0;
+}
