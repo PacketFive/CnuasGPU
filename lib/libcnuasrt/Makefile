@@ -23,7 +23,7 @@ LIBDIR  ?= $(PREFIX)/lib
 INCDIR  ?= $(PREFIX)/include/cnuas
 
 SRCS := cnuasrt.c
-OBJS := $(SRCS:.c=.o)
+OBJS := $(SRCS:.c=.o) cnuasir_object.o
 
 all: $(SO_REAL) $(SO_NAME) $(SO_LINK)
 
@@ -45,6 +45,12 @@ $(SO_LINK): $(SO_NAME)
 	ln -sf $(SO_NAME) $@
 
 %.o: %.c
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+# The CnuasIR header parser. cnuasModuleLoad validates an object before
+# it is ever launched, so the runtime needs the parser itself and cannot
+# leave that to whichever backend happens to be selected.
+cnuasir_object.o: ../cnuasir/cnuasir_object.c ../cnuasir/cnuasir.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 install: all

@@ -128,6 +128,71 @@ cnuasError_t  cnuasSgemm(cnuasDevicePtr_t c,
                        size_t M, size_t N, size_t K,
                        float alpha, float beta);
 
+/*
+ * Kernel modules (Phase 6.4c).
+ *
+ * A module is a CnuasIR object, validated once at load and then launched
+ * as often as the caller likes. Loading and launching are separate for
+ * the same reason they are separate in every other accelerator runtime:
+ * validation and any future translation are expensive, launching is not,
+ * and a caller in a loop should pay the first cost once.
+ *
+ * The image is copied at load, so the caller may free or reuse its
+ * buffer immediately.
+ */
+typedef struct cnuasModule *cnuasModule_t;
+
+/*
+ * How one argument reaches the kernel. Every argument occupies one
+ * 64-bit register, but a device pointer has to be translated from the
+ * device address space into the host mapping first, and its extent must
+ * be known for that translation to be checked.
+ *
+ * There is no floating point argument kind. The CnuasIR v0.1 subset has
+ * no move between the integer and floating point register files, so a
+ * kernel cannot get a float out of an argument register; it has to load
+ * one from memory. Passing a float means putting it in a device buffer
+ * and passing that buffer, which is what the shipped kernels do with
+ * alpha and beta.
+ */
+typedef enum {
+	cnuasArgDevicePtr = 0,  /* translated and bounds checked */
+	cnuasArgScalar    = 1,  /* passed through unchanged */
+} cnuasKernelArgKind;
+
+struct cnuasKernelArg {
+	cnuasKernelArgKind kind;
+	union {
+		struct {
+			cnuasDevicePtr_t ptr;
+			size_t           bytes;  /* extent the kernel may touch */
+		} device;
+		uint64_t scalar;
+	} u;
+};
+
+cnuasError_t  cnuasModuleLoad(cnuasModule_t *module,
+                              const void *image,
+                              size_t bytes);
+
+cnuasError_t  cnuasModuleUnload(cnuasModule_t module);
+
+/*
+ * Run a loaded module on the current device's compute backend.
+ *
+ * n_args must equal the argument count the module's header declares; a
+ * mismatch is refused rather than padded, because the two sides
+ * disagreeing about a signature is how a kernel ends up writing outside
+ * the buffer it was given.
+ *
+ * Fails with cnuasErrorNotSupported when the active compute backend
+ * cannot execute CnuasIR. Only the interpreting backend can today, and
+ * it is selected with CNUAS_COMPUTE_BACKEND=cnuasir.
+ */
+cnuasError_t  cnuasLaunchKernel(cnuasModule_t module,
+                                const struct cnuasKernelArg *args,
+                                size_t n_args);
+
 const char  *cnuasGetErrorString(cnuasError_t err);
 
 #ifdef __cplusplus

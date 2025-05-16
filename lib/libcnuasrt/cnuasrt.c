@@ -19,6 +19,7 @@
 #include "cnuasrt.h"
 #include "../libcnuasdev/cnuasdev.h"
 #include "../compute/common/cnuas_compute_ops.h"
+#include "../cnuasir/cnuasir.h"
 
 #include <limits.h>
 #include <pthread.h>
@@ -482,4 +483,110 @@ cnuasError_t cnuasSgemm(cnuasDevicePtr_t cptr, cnuasDevicePtr_t aptr,
 
 	int mi = (int)M, ni = (int)N, ki = (int)K;
 	return backend->sgemm(mi, ni, ki, alpha, A, ki, B, ni, beta, C, ni);
+}
+
+
+/* ------------------------------------------------------------------------
+ * Kernel modules (Phase 6.4c)
+ * ------------------------------------------------------------------------ */
+
+/*
+ * A module owns a private copy of the object. The caller's buffer is not
+ * retained: a kernel that outlives the memory it was loaded from is a
+ * use after free that only shows up under load, and copying a few
+ * hundred bytes once is not a cost worth arguing about.
+ */
+struct cnuasModule {
+	uint8_t              *image;
+	size_t                bytes;
+	struct cnuasir_header hdr;
+};
+
+cnuasError_t cnuasModuleLoad(cnuasModule_t *module, const void *image,
+                             size_t bytes)
+{
+	if (!module || !image || bytes == 0)
+		return cnuasErrorInvalidValue;
+	*module = NULL;
+
+	struct cnuasir_header hdr;
+	if (cnuasir_parse(image, bytes, &hdr) != CNUASIR_OK)
+		return cnuasErrorInvalidValue;
+
+	struct cnuasModule *m = calloc(1, sizeof(*m));
+	if (!m)
+		return cnuasErrorMemoryAllocation;
+
+	m->image = malloc(bytes);
+	if (!m->image) {
+		free(m);
+		return cnuasErrorMemoryAllocation;
+	}
+	memcpy(m->image, image, bytes);
+	m->bytes = bytes;
+	m->hdr = hdr;
+
+	*module = m;
+	return cnuasSuccess;
+}
+
+cnuasError_t cnuasModuleUnload(cnuasModule_t module)
+{
+	if (!module)
+		return cnuasErrorInvalidValue;
+	free(module->image);
+	free(module);
+	return cnuasSuccess;
+}
+
+cnuasError_t cnuasLaunchKernel(cnuasModule_t module,
+                               const struct cnuasKernelArg *args,
+                               size_t n_args)
+{
+	if (!module)
+		return cnuasErrorInvalidValue;
+	if (n_args && !args)
+		return cnuasErrorInvalidValue;
+	if (n_args > CNUASIR_MAX_ARGS)
+		return cnuasErrorInvalidValue;
+	if (module->hdr.arg_count != n_args)
+		return cnuasErrorInvalidValue;
+
+	const struct cnuas_compute_ops *backend = cnuas_compute_get();
+	if (!backend)
+		return no_backend();
+	if (!backend->execute_cnuasir)
+		return cnuasErrorNotSupported;
+
+	int dev = t_current_device;
+	void *slots[CNUASIR_MAX_ARGS];
+
+	for (size_t i = 0; i < n_args; i++) {
+		switch (args[i].kind) {
+		case cnuasArgDevicePtr: {
+			void *host = NULL;
+			cnuasError_t e = resolve_dev_ptr(dev,
+			                                 args[i].u.device.ptr,
+			                                 args[i].u.device.bytes,
+			                                 &host);
+			/* The extent is checked here and nowhere else. The
+			 * interpreter deliberately does not bounds check the
+			 * addresses a kernel computes, so this translation is
+			 * the only thing standing between a wrong length and
+			 * a write outside the device mapping. */
+			if (e != cnuasSuccess)
+				return e;
+			slots[i] = host;
+			break;
+		}
+		case cnuasArgScalar:
+			slots[i] = (void *)(uintptr_t)args[i].u.scalar;
+			break;
+		default:
+			return cnuasErrorInvalidValue;
+		}
+	}
+
+	return backend->execute_cnuasir(module->image, module->bytes,
+	                                slots, n_args);
 }
