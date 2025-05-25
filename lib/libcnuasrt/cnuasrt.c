@@ -22,6 +22,7 @@
 #include "../cnuasir/cnuasir.h"
 
 #include <limits.h>
+#include <stdint.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -415,6 +416,79 @@ cnuasError_t cnuasVectorAddF32(cnuasDevicePtr_t c, cnuasDevicePtr_t a,
 	return backend->vector_add_f32(pc, pa, pb, n);
 }
 
+/*
+ * Activations.
+ *
+ * Each one resolves its device pointers, checks that the selected backend
+ * advertises the activation set, and forwards. y == x is permitted and is
+ * the common case, so the two resolutions are allowed to return the same
+ * host pointer.
+ *
+ * The shared body is a macro rather than a helper taking a function
+ * pointer because the member being called differs per entry point, and a
+ * helper would have to take an offset into the vtable, which is harder to
+ * read than the repetition it saves.
+ */
+#define CNUAS_ACT_UNARY(fn, member)                                          \
+cnuasError_t fn(cnuasDevicePtr_t y, cnuasDevicePtr_t x, size_t n)            \
+{                                                                            \
+	if (n == 0)                                                          \
+		return cnuasErrorInvalidValue;                               \
+                                                                             \
+	int dev = t_current_device;                                          \
+	float *px = NULL, *py = NULL;                                        \
+	cnuasError_t e;                                                      \
+	if ((e = resolve_dev_ptr(dev, x, n * sizeof(float), (void **)&px)))  \
+		return e;                                                    \
+	if ((e = resolve_dev_ptr(dev, y, n * sizeof(float), (void **)&py)))  \
+		return e;                                                    \
+                                                                             \
+	const struct cnuas_compute_ops *backend = cnuas_compute_get();       \
+	if (!backend)                                                        \
+		return no_backend();                                         \
+	if (!backend->member)                                                \
+		return cnuasErrorNotSupported;                               \
+	return backend->member(py, px, n);                                   \
+}
+
+CNUAS_ACT_UNARY(cnuasReluF32,    act_relu_f32)
+CNUAS_ACT_UNARY(cnuasGeluF32,    act_gelu_f32)
+CNUAS_ACT_UNARY(cnuasSiluF32,    act_silu_f32)
+CNUAS_ACT_UNARY(cnuasSigmoidF32, act_sigmoid_f32)
+CNUAS_ACT_UNARY(cnuasTanhF32,    act_tanh_f32)
+
+#undef CNUAS_ACT_UNARY
+
+cnuasError_t cnuasSoftmaxF32(cnuasDevicePtr_t y, cnuasDevicePtr_t x,
+                             size_t rows, size_t cols)
+{
+	if (rows == 0 || cols == 0)
+		return cnuasErrorInvalidValue;
+	/* Reject a row count times column count that would wrap, rather than
+	 * resolving a byte length smaller than the region actually read. */
+	if (rows > SIZE_MAX / cols)
+		return cnuasErrorInvalidValue;
+
+	size_t n = rows * cols;
+	if (n > SIZE_MAX / sizeof(float))
+		return cnuasErrorInvalidValue;
+
+	int dev = t_current_device;
+	float *px = NULL, *py = NULL;
+	cnuasError_t e;
+	if ((e = resolve_dev_ptr(dev, x, n * sizeof(float), (void **)&px)))
+		return e;
+	if ((e = resolve_dev_ptr(dev, y, n * sizeof(float), (void **)&py)))
+		return e;
+
+	const struct cnuas_compute_ops *backend = cnuas_compute_get();
+	if (!backend)
+		return no_backend();
+	if (!backend->act_softmax_f32)
+		return cnuasErrorNotSupported;
+	return backend->act_softmax_f32(py, px, rows, cols);
+}
+
 cnuasError_t cnuasVectorScaleF32(cnuasDevicePtr_t y, cnuasDevicePtr_t x,
                                float alpha, size_t n)
 {
@@ -483,6 +557,45 @@ cnuasError_t cnuasSgemm(cnuasDevicePtr_t cptr, cnuasDevicePtr_t aptr,
 
 	int mi = (int)M, ni = (int)N, ki = (int)K;
 	return backend->sgemm(mi, ni, ki, alpha, A, ki, B, ni, beta, C, ni);
+}
+
+cnuasError_t cnuasSgemmNT(cnuasDevicePtr_t cptr, cnuasDevicePtr_t aptr,
+                        cnuasDevicePtr_t bptr, size_t M, size_t N, size_t K,
+                        float alpha, float beta)
+{
+	if (M == 0 || N == 0 || K == 0)
+		return cnuasErrorInvalidValue;
+	if (M > (size_t)INT_MAX || N > (size_t)INT_MAX || K > (size_t)INT_MAX)
+		return cnuasErrorInvalidValue;
+
+	int dev = t_current_device;
+	float *A = NULL, *B = NULL, *C = NULL;
+	cnuasError_t e;
+	if ((e = resolve_dev_ptr(dev, aptr, M * K * sizeof(float),
+	                         (void **)&A)))
+		return e;
+	/* B is N x K here, not K x N; same element count, but the bound
+	 * is written this way round so it still reads as rows times ld. */
+	if ((e = resolve_dev_ptr(dev, bptr, N * K * sizeof(float),
+	                         (void **)&B)))
+		return e;
+	if ((e = resolve_dev_ptr(dev, cptr, M * N * sizeof(float),
+	                         (void **)&C)))
+		return e;
+
+	const struct cnuas_compute_ops *backend = cnuas_compute_get();
+	if (!backend)
+		return no_backend();
+	/* A backend built against ABI 0.2 zero-fills this slot, so the
+	 * pointer test is the load-bearing one; the capability bit is
+	 * checked too so that a backend cannot advertise the operation
+	 * without providing it. */
+	if (!backend->sgemm_nt ||
+	    !(backend->caps & CNUAS_CCAP_GEMM_NT_F32))
+		return cnuasErrorNotSupported;
+
+	int mi = (int)M, ni = (int)N, ki = (int)K;
+	return backend->sgemm_nt(mi, ni, ki, alpha, A, ki, B, ki, beta, C, ni);
 }
 
 

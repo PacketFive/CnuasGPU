@@ -110,6 +110,26 @@ cnuasError_t  cnuasVectorDotF32(cnuasDevicePtr_t a,
                               float *out);
 
 /*
+ * Elementwise activations over n floats of device memory.
+ *
+ * y and x may be the same pointer; activation in place is the normal case
+ * in an inference graph. They return cnuasErrorNotSupported when the
+ * selected backend does not advertise CNUAS_CCAP_ACTIVATION_F32, which is
+ * the case for the CnuasIR interpreting backend, because the exponential
+ * these need is not in the CnuasIR v0.1 subset.
+ */
+cnuasError_t  cnuasReluF32(cnuasDevicePtr_t y, cnuasDevicePtr_t x, size_t n);
+cnuasError_t  cnuasGeluF32(cnuasDevicePtr_t y, cnuasDevicePtr_t x, size_t n);
+cnuasError_t  cnuasSiluF32(cnuasDevicePtr_t y, cnuasDevicePtr_t x, size_t n);
+cnuasError_t  cnuasSigmoidF32(cnuasDevicePtr_t y, cnuasDevicePtr_t x,
+                              size_t n);
+cnuasError_t  cnuasTanhF32(cnuasDevicePtr_t y, cnuasDevicePtr_t x, size_t n);
+
+/* Row wise softmax over a row major rows x cols matrix. */
+cnuasError_t  cnuasSoftmaxF32(cnuasDevicePtr_t y, cnuasDevicePtr_t x,
+                              size_t rows, size_t cols);
+
+/*
  * Single-precision GEMM: C = alpha * A * B + beta * C.
  *
  * All matrices are row-major (i.e. element (i,j) at offset i*ld + j).
@@ -127,6 +147,32 @@ cnuasError_t  cnuasSgemm(cnuasDevicePtr_t c,
                        cnuasDevicePtr_t b,
                        size_t M, size_t N, size_t K,
                        float alpha, float beta);
+
+/*
+ * Single-precision GEMM with the second operand transposed:
+ * C = alpha * A * B' + beta * C.
+ *
+ * Row-major as above, but B is stored N x K (ldb = K) rather than
+ * K x N, so element (j, k) of B is the k'th component of the j'th
+ * column of the product.
+ *
+ * This is the shape an inference graph actually produces: a weight
+ * matrix held one row per output neuron, applied to a batch of
+ * activations, is A times B transposed. Without it a caller has to
+ * materialise the transpose in a scratch buffer first, which is a
+ * whole extra pass over the weights and an allocation on the critical
+ * path. It also runs no slower than cnuasSgemm, because both operands
+ * are packed into the same panel layout before the microkernel sees
+ * them and only the packing step reads them differently.
+ *
+ * Returns cnuasErrorNotSupported if the active compute backend does not
+ * advertise CNUAS_CCAP_GEMM_NT_F32.
+ */
+cnuasError_t  cnuasSgemmNT(cnuasDevicePtr_t c,
+                         cnuasDevicePtr_t a,
+                         cnuasDevicePtr_t b,
+                         size_t M, size_t N, size_t K,
+                         float alpha, float beta);
 
 /*
  * Kernel modules (Phase 6.4c).
