@@ -283,9 +283,40 @@ cnuasblasStatus_t cnuasblasSgemm(cnuasblasHandle_t handle,
 		return CNUASBLAS_STATUS_INVALID_VALUE;
 	if (m == 0 || n == 0 || k == 0)
 		return CNUASBLAS_STATUS_SUCCESS;
-	if (op_is_transpose(transa) || op_is_transpose(transb))
+	if (op_is_transpose(transb))
 		return CNUASBLAS_STATUS_NOT_SUPPORTED;
-	if (lda != m || ldb != k || ldc != m)
+	if (ldc != m)
+		return CNUASBLAS_STATUS_NOT_SUPPORTED;
+
+	if (op_is_transpose(transa)) {
+		/*
+		 * A is k by m here, so its leading dimension is k, and the
+		 * row-major reading of the same bytes is an m by k matrix
+		 * whose row i is column i of A. Call that A_r; likewise the
+		 * row-major reading of B (k by n, ldb = k) is an n by k
+		 * matrix B_r. Then
+		 *
+		 *   C[i + j*m] = sum_p A[p + i*k] * B[p + j*k]
+		 *              = sum_p A_r[i][p] * B_r[j][p]
+		 *
+		 * and the row-major reading of C (m by n, ldc = m) is the
+		 * n by m matrix C_r with C_r[j][i] = C[i + j*m], so
+		 *
+		 *   C_r = B_r * A_r'
+		 *
+		 * which is cnuasSgemmNT with the operands swapped, exactly
+		 * as the non-transposed path swaps them for cnuasSgemm. No
+		 * data is moved: the transpose is absorbed into how the
+		 * kernel packs its operand.
+		 */
+		if (lda != k || ldb != k)
+			return CNUASBLAS_STATUS_NOT_SUPPORTED;
+		return from_rt(cnuasSgemmNT(C, B, A,
+		                            (size_t)n, (size_t)m, (size_t)k,
+		                            *alpha, *beta));
+	}
+
+	if (lda != m || ldb != k)
 		return CNUASBLAS_STATUS_NOT_SUPPORTED;
 
 	/* C' (n by m) = alpha * B' (n by k) * A' (k by m) + beta * C' */

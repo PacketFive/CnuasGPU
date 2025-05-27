@@ -44,7 +44,7 @@ typedef enum {
 
 typedef enum {
 	CNUASBLAS_OP_N = 0,	/* use the matrix as given */
-	CNUASBLAS_OP_T = 1,	/* transpose, not supported in v0.1 */
+	CNUASBLAS_OP_T = 1,	/* transpose; supported for A in Sgemm */
 	CNUASBLAS_OP_C = 2,	/* conjugate transpose, real so same as OP_T */
 } cnuasblasOperation_t;
 
@@ -117,8 +117,18 @@ cnuasblasStatus_t cnuasblasSgemv(cnuasblasHandle_t handle,
  *   B is k by n, ldb >= k
  *   C is m by n, ldc >= m
  *
- * transa and transb must be CNUASBLAS_OP_N, and the leading dimensions
- * must be exactly m, k and m respectively, for the reasons given above.
+ * transa may be CNUASBLAS_OP_N or CNUASBLAS_OP_T; transb must be
+ * CNUASBLAS_OP_N. With transa == CNUASBLAS_OP_T, A is supplied k by m
+ * instead, so lda must be k rather than m, and the transpose costs
+ * nothing: it is absorbed into how the kernel packs the operand, not
+ * performed as a separate pass.
+ *
+ * The leading dimensions must still be exactly packed, for the reasons
+ * given above: m, k and m with transa == CNUASBLAS_OP_N, and k, k and m
+ * with transa == CNUASBLAS_OP_T. A padded leading dimension is refused
+ * rather than reinterpreted, which matters most here because passing
+ * the untransposed lda is the natural mistake when switching a call
+ * from OP_N to OP_T.
  */
 cnuasblasStatus_t cnuasblasSgemm(cnuasblasHandle_t handle,
                                  cnuasblasOperation_t transa,

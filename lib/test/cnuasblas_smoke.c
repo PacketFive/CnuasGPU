@@ -146,6 +146,79 @@ out:
 	free(hA); free(hB); free(hC); free(hRef); free(hOut);
 }
 
+/*
+ * The same product, but with A supplied already transposed, so it is
+ * stored k by m and CnuasBLAS is asked for OP_T. The reference is the
+ * untransposed reference applied to the untransposed A, which means a
+ * pass is an assertion that the two spellings of the same mathematics
+ * agree, and it is checked against ref_gemm_cm rather than against the
+ * OP_N call so that a fault common to both paths cannot hide.
+ *
+ * m, n and k are deliberately distinct in every call: with a square or
+ * symmetric case an operand swapped in the wrong order still produces
+ * the right numbers, which is the classic way a transpose bug survives
+ * its own test.
+ */
+static void test_gemm_t(cnuasblasHandle_t h, int m, int n, int k,
+                        float alpha, float beta)
+{
+	char label[96];
+	float *hA = malloc((size_t)m*k*sizeof(float));
+	float *hAt = malloc((size_t)m*k*sizeof(float));
+	float *hB = malloc((size_t)k*n*sizeof(float));
+	float *hC = malloc((size_t)m*n*sizeof(float));
+	float *hRef = malloc((size_t)m*n*sizeof(float));
+	float *hOut = malloc((size_t)m*n*sizeof(float));
+	cnuasDevicePtr_t dA = 0, dB = 0, dC = 0;
+	cnuasblasStatus_t s;
+
+	if (!hA || !hAt || !hB || !hC || !hRef || !hOut) {
+		ok("gemm transposed allocation", 0);
+		goto out;
+	}
+	for (int i = 0; i < m*k; i++) hA[i] = frand();
+	for (int i = 0; i < k*n; i++) hB[i] = frand();
+	for (int i = 0; i < m*n; i++) hC[i] = frand();
+	memcpy(hRef, hC, (size_t)m*n*sizeof(float));
+	ref_gemm_cm(m, n, k, alpha, hA, hB, beta, hRef);
+
+	/* hA is m by k column major; hAt is the same matrix stored k by m,
+	 * which is what OP_T means the caller has. */
+	for (int i = 0; i < m; i++)
+		for (int p = 0; p < k; p++)
+			hAt[p + i*k] = hA[i + p*m];
+
+	if (upload(&dA, hAt, (size_t)m*k) || upload(&dB, hB, (size_t)k*n) ||
+	    upload(&dC, hC, (size_t)m*n)) {
+		ok("gemm transposed upload", 0);
+		goto out;
+	}
+
+	s = cnuasblasSgemm(h, CNUASBLAS_OP_T, CNUASBLAS_OP_N, m, n, k,
+	                   &alpha, dA, k, dB, k, &beta, dC, m);
+	snprintf(label, sizeof(label),
+	         "sgemm OP_T %dx%dx%d a=%.1f b=%.1f status",
+	         m, n, k, (double)alpha, (double)beta);
+	ok_status(label, s, CNUASBLAS_STATUS_SUCCESS);
+	if (s != CNUASBLAS_STATUS_SUCCESS)
+		goto out;
+
+	if (download(hOut, dC, (size_t)m*n)) {
+		ok("gemm transposed download", 0);
+		goto out;
+	}
+	snprintf(label, sizeof(label),
+	         "sgemm OP_T %dx%dx%d equals the untransposed product",
+	         m, n, k);
+	ok(label, close_enough(hOut, hRef, (size_t)m*n, 1e-4f));
+
+out:
+	if (dA) cnuasFree(dA);
+	if (dB) cnuasFree(dB);
+	if (dC) cnuasFree(dC);
+	free(hA); free(hAt); free(hB); free(hC); free(hRef); free(hOut);
+}
+
 static void test_gemv(cnuasblasHandle_t h, int m, int n)
 {
 	const float alpha = 1.5f, beta = -0.25f;
@@ -272,8 +345,17 @@ static void test_refusals(cnuasblasHandle_t h)
 		return;
 	}
 
-	ok_status("gemm with transposed A",
+	/* OP_T on A is supported now, but only with the packed leading
+	 * dimension it implies, which for a k by m operand is k. Passing
+	 * the untransposed lda is the mistake a caller porting from the
+	 * OP_N path would actually make, so it has to be refused rather
+	 * than quietly reinterpreted. */
+	ok_status("gemm with transposed A and a padded leading dimension",
 	          cnuasblasSgemm(h, CNUASBLAS_OP_T, CNUASBLAS_OP_N, 4, 4, 4,
+	                         &one, d, 8, d, 4, &zero, d, 4),
+	          CNUASBLAS_STATUS_NOT_SUPPORTED);
+	ok_status("gemm with both operands transposed",
+	          cnuasblasSgemm(h, CNUASBLAS_OP_T, CNUASBLAS_OP_T, 4, 4, 4,
 	                         &one, d, 4, d, 4, &zero, d, 4),
 	          CNUASBLAS_STATUS_NOT_SUPPORTED);
 	ok_status("gemm with conjugate transposed B",
@@ -367,6 +449,10 @@ int main(void)
 	test_gemm(h, 5, 9, 7, 1.0f, 0.0f);
 	test_gemm(h, 5, 9, 7, 2.5f, -1.0f);
 	test_gemm(h, 64, 32, 48, 1.0f, 0.5f);
+	test_gemm_t(h, 8, 5, 3, 1.0f, 0.0f);
+	test_gemm_t(h, 5, 9, 7, 2.5f, -1.0f);
+	test_gemm_t(h, 64, 32, 48, 1.0f, 0.5f);
+	test_gemm_t(h, 1, 37, 96, 1.0f, 0.0f);
 	test_gemv(h, 37, 23);
 	test_level1(h);
 	test_refusals(h);

@@ -181,6 +181,26 @@ cnuasError_t cnuasSgemm(cnuasDevicePtr_t c, cnuasDevicePtr_t a,
 	                  host(c), (int)N);
 }
 
+cnuasError_t cnuasSgemmNT(cnuasDevicePtr_t c, cnuasDevicePtr_t a,
+                          cnuasDevicePtr_t b,
+                          size_t M, size_t N, size_t K,
+                          float alpha, float beta)
+{
+	const struct cnuas_compute_ops *ops = backend();
+
+	if (M == 0 || N == 0 || K == 0)
+		return cnuasErrorInvalidValue;
+	if (!ops || !ops->sgemm_nt ||
+	    !(ops->caps & CNUAS_CCAP_GEMM_NT_F32))
+		return cnuasErrorNotSupported;
+	/* B is N by K, so its leading dimension is K, not N. */
+	return ops->sgemm_nt((int)M, (int)N, (int)K, alpha,
+	                     host(a), (int)K,
+	                     host(b), (int)K,
+	                     beta,
+	                     host(c), (int)N);
+}
+
 const char *cnuasGetErrorString(cnuasError_t err)
 {
 	switch (err) {
