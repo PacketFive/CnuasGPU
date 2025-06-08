@@ -12,9 +12,18 @@
 #include "cnuasdev.h"
 
 struct cnuasdev_device {
-	int fd;
+	int fd;              /* -1 for the host backend, which has no node */
 	int index;
 	char path[64];
+
+	/*
+	 * Host backend state. When host_arena is non-NULL this handle is
+	 * served entirely from process memory and no ioctl is issued. See
+	 * the header comment in cnuasdev_host.c.
+	 */
+	void   *host_arena;
+	size_t  host_arena_size;
+	size_t  host_bump;
 	/* Cached on first use by the link layer. The gpu_id is fixed at
 	 * device creation by the QEMU property, so it cannot change while
 	 * the handle is open, and reading it per frame would put an ioctl
