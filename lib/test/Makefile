@@ -5,9 +5,10 @@ LDFLAGS ?= -L../libcnuasrt -L../libcnuasdev \
 LIBS    := -lcnuasrt -lcnuasdev
 
 all: cnuasrt_smoke multi_gpu_smoke compute_smoke sgemm_smoke compute_backend_smoke \
+     cnuasrt_activation_smoke cnuasdev_host_smoke \
      compute_so_smoke cnuasir_object_smoke cnuasblas_smoke \
      cnuasblas_host_smoke cnuaslink_frame_smoke cnuasccl_smoke \
-     cnuasir_interp_smoke cnuasrt_module_smoke
+     cnuasir_interp_smoke cnuasrt_module_smoke cnuasdev_arena_size_smoke
 
 cnuasrt_smoke: cnuasrt_smoke.c
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $< $(LIBS)
@@ -45,6 +46,20 @@ cnuasir_interp_smoke: cnuasir_interp_smoke.c ../compute/cnuasir/interp.c \
 # every path it covers is one that returns before a device is touched.
 cnuasrt_module_smoke: cnuasrt_module_smoke.c
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $< $(LIBS)
+
+# Host device backend, exercised directly rather than through the runtime
+# so a failure is attributable to the backend. Needs no device by
+# definition: it is the code that stands in for one.
+cnuasdev_host_smoke: cnuasdev_host_smoke.c
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $< -lcnuasdev
+
+# Arena sizing and the 4 GiB offset boundary. Declares a very large arena
+# but touches only a few pages, so it is as cheap as the small tests.
+cnuasdev_arena_size_smoke: cnuasdev_arena_size_smoke.c
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $< -lcnuasdev
+
+cnuasrt_activation_smoke: cnuasrt_activation_smoke.c
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $< $(LIBS) -lm
 
 multi_gpu_smoke: multi_gpu_smoke.c
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $< $(LIBS)
@@ -103,9 +118,25 @@ compute_so_smoke: compute_so_smoke.c
 # that it failed; nothing here should normally use it.
 HOST_TESTS := compute_backend_smoke compute_so_smoke cnuasir_object_smoke \
               cnuasblas_host_smoke cnuaslink_frame_smoke cnuasccl_smoke \
-              cnuasir_interp_smoke cnuasrt_module_smoke
+              cnuasir_interp_smoke cnuasrt_module_smoke \
+              cnuasdev_host_smoke cnuasrt_activation_smoke \
+              cnuasdev_arena_size_smoke
 
-check: $(HOST_TESTS)
+# cnuasrt_activation_smoke resolves device pointers through libcnuasrt, so
+# it needs a device. It sits in HOST_TESTS because the host device backend
+# supplies one from process memory; see CnuasGPU_Device_Backends.md. If it
+# starts reporting 77, that backend has stopped being selected rather than
+# the activations having broken.
+
+# Tests that need a device but not a real one: the host backend satisfies
+# them, so they run here instead of only inside a guest. They are kept in
+# their own group because they are the ones that would start skipping if
+# the backend regressed, and CNUAS_DEVICE_BACKEND has to be set for them.
+# multi_gpu_smoke stays out: it needs two devices and the host backend
+# presents one, so it skips by design.
+HOSTDEV_TESTS := cnuasrt_smoke compute_smoke sgemm_smoke cnuasblas_smoke
+
+check: $(HOST_TESTS) $(HOSTDEV_TESTS)
 	@fail=0; skip=0; \
 	for t in $(HOST_TESTS); do \
 	    printf '== %s\n' "$$t"; \
@@ -117,13 +148,25 @@ check: $(HOST_TESTS)
 	        echo "   FAIL"; ./$$t 2>&1 | tail -20; fail=$$((fail+1)); \
 	    fi; \
 	done; \
+	for t in $(HOSTDEV_TESTS); do \
+	    printf '== %s (host device backend)\n' "$$t"; \
+	    if CNUAS_DEVICE_BACKEND=host ./$$t >/dev/null 2>&1; then \
+	        echo "   PASS"; \
+	    elif [ $$? -eq 77 ]; then \
+	        echo "   SKIP"; skip=$$((skip+1)); \
+	    else \
+	        echo "   FAIL"; CNUAS_DEVICE_BACKEND=host ./$$t 2>&1 | tail -20; \
+	        fail=$$((fail+1)); \
+	    fi; \
+	done; \
 	echo; echo "host tests: $$fail failure(s), $$skip skipped"; \
 	[ $$fail -eq 0 ]
 
 clean:
 	rm -f cnuasrt_smoke multi_gpu_smoke compute_smoke sgemm_smoke compute_backend_smoke \
 	      compute_so_smoke cnuasir_object_smoke cnuasblas_smoke \
-	      cnuasblas_host_smoke cnuaslink_frame_smoke cnuasccl_smoke \
+	      cnuasblas_host_smoke cnuaslink_frame_smoke cnuasccl_smoke cnuasrt_activation_smoke \
+	      cnuasdev_host_smoke cnuasdev_arena_size_smoke \
 	      cnuasir_interp_smoke cnuasrt_module_smoke
 
 .PHONY: all check clean
