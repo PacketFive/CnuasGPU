@@ -10,6 +10,7 @@ PYTHON ?= python3
 PREFIX ?= /usr/local
 BINDIR ?= $(PREFIX)/bin
 PKGDIR ?= $(PREFIX)/lib/cnuas/cnuasir
+CCDIR ?= $(PREFIX)/lib/cnuas/cnuascc
 
 TOOLS := cnuasir-pack.py cnuasir-validate.py cnuasir-dis.py
 
@@ -21,15 +22,19 @@ all:
 
 check:
 	@$(PYTHON) test/test_cnuasir_tools.py
+	@$(PYTHON) test/test_cnuascc.py
 
 install:
 	$(MAKE) -C cnuassmi install
 	install -d $(DESTDIR)$(BINDIR) $(DESTDIR)$(PKGDIR)
 	install -m 0644 cnuasir/*.py $(DESTDIR)$(PKGDIR)/
 	install -m 0755 $(TOOLS) $(DESTDIR)$(BINDIR)/
+	install -d $(DESTDIR)$(CCDIR)
+	install -m 0644 cnuascc/*.py $(DESTDIR)$(CCDIR)/
+	install -m 0755 cnuascc-compile.py $(DESTDIR)$(BINDIR)/cnuascc
 
 clean:
 	$(MAKE) -C cnuassmi clean
-	rm -rf cnuasir/__pycache__ test/__pycache__
+	rm -rf cnuasir/__pycache__ cnuascc/__pycache__ test/__pycache__
 
 .PHONY: all check install clean
