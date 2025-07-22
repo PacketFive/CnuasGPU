@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""RV64 instruction encoder for the CnuasIR v0.1 scalar subset.
+"""RV64 instruction encoder for the CnuasIR v0.1 subset.
 
 This is the inverse of ``tools/cnuasir/isa.py``, which decodes. The two are
 written from the same specification but not from each other, and
@@ -9,9 +9,15 @@ as a decode that disagrees rather than as a kernel that quietly computes the
 wrong answer, which is the failure mode worth guarding against: a wrong
 immediate field still executes.
 
-Only the scalar subset is covered. Vector code generation is not part of
-roadmap 8.3c, and a kernel that needs a vector instruction is written in
-CnuasIR by hand for now.
+The scalar subset is covered in full. The vector subset is covered only for
+the specific instructions the code generator's loop lowering (§10.4 of
+docs/CnuasCC_Language.md) actually emits: the vector loads and stores, the
+three elementwise arithmetic forms, the two fused multiply-add forms, the
+scalar-to-vector splat, and the `vsetvli` that configures them. A kernel
+that would need any other vector instruction is refused by the front end
+rather than assembled here from a wider table, so extending the table
+without extending the front end is deliberately not enough to widen the
+language.
 
 Field layouts follow the RISC-V unprivileged specification, volume I. The
 immediate scrambling in the branch and jump forms is the part most likely to
@@ -393,9 +399,151 @@ def fneg_s(rd, rs):
     return fp_sign("fsgnjn.s", rd, rs, rs)
 
 
+# ---------------------------------------------------------------------------
+# Vector subset. Only the instructions the code generator's canonical for
+# loop lowering (docs/CnuasCC_Language.md §10.4) actually emits. Extending
+# the table without extending the front end will not widen the language:
+# the code generator has no path that reaches, for example, ``vsub.vv``,
+# and the parser has no syntax for a program to request one.
+#
+# All vector instructions are unmasked and hold vtype fixed at
+# ``e32,m1,ta,ma``, so the mask and vtype fields are baked into the helpers
+# rather than passed as arguments. This is the one configuration the
+# interpreter accepts (docs/CnuasIR.md §2).
+# ---------------------------------------------------------------------------
+
+# vtype immediate for e32,m1,ta,ma: vsew=2 (SEW=32) in bits 3:5, vlmul=0
+# (LMUL=1) in bits 0:2, vta=1 in bit 6, vma=1 in bit 7. All other bits zero.
+VTYPE_E32M1_TA_MA = 0xD0
+
+# Named funct3 values for the OP-V major opcode, so that the encoders below
+# read as they do in the RVV manual.
+_OPIVV = 0
+_OPFVV = 1
+_OPMVV = 2
+_OPIVX = 4
+_OPFVF = 5
+_OPCFG = 7
+
+# Unmasked; the mask bit is inverted with respect to the mnemonic, which
+# spells the masked form with ``,v0.t``.
+_VM_UNMASKED = 1
+
+
+class VReg:
+    """Vector register numbers.
+
+    ``V0`` is reserved as the mask register in RVV, and none of the code
+    generator's emissions use masked forms, so the code generator's vector
+    register pool starts at ``V1`` to leave the mask alone.
+    """
+
+    def __init__(self):
+        raise TypeError("VReg is a namespace")
+
+
+for _i in range(32):
+    setattr(VReg, "V%d" % _i, _i)
+
+
+def _check_vreg(n, what):
+    if not isinstance(n, int) or not 0 <= n < 32:
+        raise ValueError("%s vector register %r out of range" % (what, n))
+
+
+def _v_type(f6, vm, vs2, vs1, f3, vd):
+    _check_vreg(vd, "destination")
+    _check_vreg(vs2, "second vector source")
+    _check_reg(vs1, "vector rs1 field")
+    if not 0 <= f6 < 64:
+        raise ValueError("funct6 %d out of range" % f6)
+    return (0x57 | (vd << 7) | (f3 << 12) | (vs1 << 15) | (vs2 << 20) |
+            ((vm & 1) << 25) | (f6 << 26))
+
+
+def vsetvli(rd, rs1, vtype=VTYPE_E32M1_TA_MA):
+    """``vsetvli rd, rs1, e32,m1,ta,ma``.
+
+    The RVV convention that ``rs1 == x0`` with ``rd != x0`` asks for VLMAX
+    is honoured by the interpreter and the FPGA fabric. Both call sites in
+    the code generator write ``x0`` there when they want the whole vector,
+    and pass the remaining count when they want the tail-safe minimum.
+    """
+    _check_reg(rd, "destination")
+    _check_reg(rs1, "source")
+    if not 0 <= vtype < (1 << 11):
+        raise ValueError("vtype %d does not fit in 11 bits" % vtype)
+    return (0x57 | (rd << 7) | (_OPCFG << 12) | (rs1 << 15) |
+            (vtype << 20))
+
+
+def vle32_v(vd, rs1):
+    """Unit stride load, 32-bit elements. ``vle32.v vd, (rs1)``."""
+    _check_vreg(vd, "destination")
+    _check_reg(rs1, "base")
+    return (0x07 | (vd << 7) | (6 << 12) | (rs1 << 15) |
+            (_VM_UNMASKED << 25))
+
+
+def vse32_v(vs3, rs1):
+    """Unit stride store, 32-bit elements. ``vse32.v vs3, (rs1)``."""
+    _check_vreg(vs3, "source")
+    _check_reg(rs1, "base")
+    return (0x27 | (vs3 << 7) | (6 << 12) | (rs1 << 15) |
+            (_VM_UNMASKED << 25))
+
+
+def vfadd_vv(vd, vs2, vs1):
+    return _v_type(0x00, _VM_UNMASKED, vs2, vs1, _OPFVV, vd)
+
+
+def vfsub_vv(vd, vs2, vs1):
+    return _v_type(0x02, _VM_UNMASKED, vs2, vs1, _OPFVV, vd)
+
+
+def vfmul_vv(vd, vs2, vs1):
+    return _v_type(0x24, _VM_UNMASKED, vs2, vs1, _OPFVV, vd)
+
+
+def vfmacc_vv(vd, vs1, vs2):
+    """``vfmacc.vv vd, vs1, vs2`` computes ``vd += vs1 * vs2``.
+
+    The operand order differs from the ordinary ``vv`` forms because ``vd``
+    is read as well as written. The C encoder next door (encode.h) takes
+    the same care, and for the same reason.
+    """
+    return _v_type(0x2C, _VM_UNMASKED, vs2, vs1, _OPFVV, vd)
+
+
+def vfmacc_vf(vd, fs1, vs2):
+    """``vfmacc.vf vd, fs1, vs2`` computes ``vd += fs1 * vs2``.
+
+    ``fs1`` is a scalar float register and is splatted implicitly by the
+    hardware. This is the instruction the SAXPY example in
+    docs/CnuasIR.md §8 depends on; without it a scalar coefficient could
+    not enter a vector loop without a separate splat.
+    """
+    return _v_type(0x2C, _VM_UNMASKED, vs2, fs1, _OPFVF, vd)
+
+
+def vfmv_v_f(vd, fs1):
+    """``vfmv.v.f vd, fs1`` splats a scalar float into every lane.
+
+    Encoded as ``vmv.v.f`` in the RVV table, which shares funct6 0x17 with
+    ``vmerge.vvm`` and ``vmv.v.x``; the three are told apart by the funct3
+    and the mask bit. Here the form is unmasked with vs2=0, which is the
+    splat.
+    """
+    return _v_type(0x17, _VM_UNMASKED, 0, fs1, _OPFVF, vd)
+
+
 __all__ = [
-    "Reg", "Diagnostic", "r_type", "i_type", "s_type", "b_type", "u_type",
-    "j_type", "op", "op_imm", "lui", "lw", "sw", "flw", "fsw", "branch",
-    "jal", "jalr", "ret", "fp_arith", "fp_sign", "fp_minmax", "fp_compare",
-    "fsqrt_s", "fcvt_s_w", "fcvt_w_s", "li", "mv", "fmv_s", "fneg_s",
+    "Reg", "VReg", "Diagnostic", "r_type", "i_type", "s_type", "b_type",
+    "u_type", "j_type", "op", "op_imm", "lui", "lw", "sw", "flw", "fsw",
+    "branch", "jal", "jalr", "ret", "fp_arith", "fp_sign", "fp_minmax",
+    "fp_compare", "fsqrt_s", "fcvt_s_w", "fcvt_w_s", "li", "mv", "fmv_s",
+    "fneg_s",
+    "VTYPE_E32M1_TA_MA", "vsetvli", "vle32_v", "vse32_v",
+    "vfadd_vv", "vfsub_vv", "vfmul_vv", "vfmacc_vv", "vfmacc_vf",
+    "vfmv_v_f",
 ]
