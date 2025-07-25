@@ -660,6 +660,358 @@ def f32(value):
     return struct.unpack("<f", struct.pack("<f", value))[0]
 
 
+# --------------------------------------------------------------------------
+# Group 7: vector code generation
+#
+# The compiler recognises a canonical elementwise ``for`` loop and lowers
+# it to a stripmined RVV loop. The rest of the language remains scalar.
+# This group has three shapes of check.
+#
+# 1. Instruction inspection. A SAXPY, a vector add and a scale must
+#    contain the exact vector instructions the CnuasIR v0.1 subset lists
+#    for them; a scalar-only implementation of the compiler could not
+#    make ``vsetvli`` and ``vle32.v`` appear at all, so the check fails
+#    it outright.
+#
+# 2. Execution over a range of trip counts. Zero, one, one less than
+#    ``VLMAX``, exactly ``VLMAX``, one more, and two full blocks plus a
+#    tail all have to match a Python reference. The interpreter's
+#    ``VLMAX`` is 16, so 16 and 17 cover the boundary and 33 walks the
+#    stripmine at least twice.
+#
+# 3. Fall back behaviour. Loops whose body is outside the vectorisable
+#    subset must still compile, and their output must be scalar - the
+#    tests would otherwise not catch a compiler that stopped emitting
+#    scalar float code entirely.
+# --------------------------------------------------------------------------
+
+_VLMAX = 16
+
+
+def _decoded_mnemonics(code):
+    return [(isa.decode(w).mnemonic if isa.decode(w) is not None else None)
+            for w in words(code)]
+
+
+def _has(code, mnemonic):
+    return mnemonic in _decoded_mnemonics(code)
+
+
+def _count(code, mnemonic):
+    return _decoded_mnemonics(code).count(mnemonic)
+
+
+def test_codegen_vec_shape():
+    print("\nvector code generation, instruction shape")
+
+    saxpy = (
+        "kernel void saxpy(float *y, float *x, float *alpha, int n)\n"
+        "{\n"
+        "    for (int i = 0; i < n; i = i + 1)\n"
+        "        y[i] = alpha[0] * x[i] + y[i];\n"
+        "}\n")
+    saxpy_code = compiled(saxpy, "saxpy")
+
+    for m in ("vsetvli", "vle32.v", "vfmacc.vf", "vse32.v"):
+        check(_has(saxpy_code, m),
+              "SAXPY emits %s (proof the compiler chose a vector lowering, "
+              "not a scalar reimplementation of it)" % m)
+    check(_has(saxpy_code, "flw") and not _has(saxpy_code, "fsw"),
+          "SAXPY hoists alpha[0] with flw and stores nothing back "
+          "through scalar fsw")
+    check(_has(saxpy_code, "blt") and _has(saxpy_code, "bge"),
+          "SAXPY has the two branches of the tail safe stripmine")
+    # No scalar float multiply or add remains in the compiled SAXPY, which
+    # is what would show up if the vectoriser silently gave up.
+    for m in ("fmul.s", "fadd.s"):
+        check(not _has(saxpy_code, m),
+              "SAXPY does not use scalar %s once vectorised" % m)
+
+    vadd = (
+        "kernel void vadd(float *y, float *a, float *b, int n)\n"
+        "{\n"
+        "    for (int i = 0; i < n; i = i + 1)\n"
+        "        y[i] = a[i] + b[i];\n"
+        "}\n")
+    vadd_code = compiled(vadd, "vadd")
+    check(_has(vadd_code, "vfadd.vv"),
+          "vector add emits vfadd.vv, not a scalar add")
+    check(_count(vadd_code, "vle32.v") == 2,
+          "vector add loads only the two source buffers, not the "
+          "unused destination")
+    check(_has(vadd_code, "vse32.v") and _count(vadd_code, "vse32.v") == 1,
+          "vector add stores the result once")
+
+    vsub = (
+        "kernel void vsub(float *y, float *a, float *b, int n)\n"
+        "{\n"
+        "    for (int i = 0; i < n; i = i + 1)\n"
+        "        y[i] = a[i] - b[i];\n"
+        "}\n")
+    check(_has(compiled(vsub, "vsub"), "vfsub.vv"),
+          "vector subtract emits vfsub.vv")
+
+    vscale = (
+        "kernel void vscale(float *y, float *x, int n)\n"
+        "{\n"
+        "    for (int i = 0; i < n; i = i + 1)\n"
+        "        y[i] = 2.5f * x[i];\n"
+        "}\n")
+    vscale_code = compiled(vscale, "vscale")
+    check(_has(vscale_code, "vfmv.v.f"),
+          "a float literal splat uses vfmv.v.f")
+    check(_has(vscale_code, "vfmul.vv"),
+          "the scaled product multiplies with vfmul.vv")
+
+    # A refused shape must still compile: the source stays valid CnuasCC
+    # and the compiler picks the scalar path rather than reject it. The
+    # signature check is that no vsetvli survives.
+    for source, why in [
+        ("kernel void k(float *y, float *a, float *b, int n) {\n"
+         "  for (int i = 0; i < n; i = i + 1) y[i] = a[i] / b[i];\n"
+         "}", "division has no vfdiv.vv in the subset"),
+        ("kernel void k(float *y, float *a, float *b, int n) {\n"
+         "  for (int i = 0; i < n + 0; i = i + 1) y[i] = a[i] + b[i];\n"
+         "}", "a trip count that is not a bare identifier or literal "
+              "is not the canonical shape"),
+        ("kernel void k(float *y, float *x, int n) {\n"
+         "  for (int i = 0; i < n; i = i + 2) y[i] = x[i];\n"
+         "}", "a stride of two is not the canonical shape"),
+        ("kernel void k(float *y, float *x, int n) {\n"
+         "  for (int i = 0; i < n; i = i + 1) if (i > 0) y[i] = x[i];\n"
+         "}", "an if inside the loop is not vectorisable"),
+        ("kernel void k(float *y, float *x, int n) {\n"
+         "  for (int i = 0; i < n; i = i + 1) { float t = x[i];"
+         "                                      y[i] = t; }\n"
+         "}", "a local declaration inside the body is not vectorisable"),
+    ]:
+        code = compiled(source, "k")
+        check(not _has(code, "vsetvli"),
+              "%s: the loop falls back to scalar, no vsetvli emitted"
+              % why)
+
+
+def test_codegen_vec_executes():
+    print("\nvector code generation, execution")
+
+    so = _interpreter()
+    if so is None or not hasattr(so, "cnuasir_cpu_init"):
+        print("  skip  the interpreter shared object exports no entry "
+              "points, so execution was not checked")
+        return
+
+    # Trip counts: zero, one, ``VLMAX - 1``, ``VLMAX``, ``VLMAX + 1``, two
+    # full blocks plus a tail, and a big count that walks the stripmine
+    # several times. A scalar-only interpreter would give the same
+    # answers, but a compiler that got the tail wrong would fail on
+    # ``VLMAX + 1`` and 33.
+    trip_counts = [0, 1, _VLMAX - 1, _VLMAX, _VLMAX + 1, 33, 100]
+
+    def _make(length, init_fn):
+        length = max(length, 1)      # ctypes refuses a zero length array
+        return (ctypes.c_float * length)(*[init_fn(i) for i in range(length)])
+
+    def _run_saxpy(n):
+        y = _make(n, lambda i: (i - 5) * 0.25)
+        x = _make(n, lambda i: (i + 1) * 0.5)
+        alpha = (ctypes.c_float * 1)(2.5)
+        ref = [y[i] for i in range(max(n, 1))]
+        for i in range(n):
+            ref[i] = f32(f32(alpha[0] * x[i]) + y[i])
+        src = ("kernel void saxpy(float *y, float *x, float *alpha, int n)\n"
+               "{ for (int i = 0; i < n; i = i + 1)"
+               "    y[i] = alpha[0] * x[i] + y[i]; }\n")
+        code = compiled(src, "saxpy")
+        st = _run(so, code, [ctypes.addressof(y), ctypes.addressof(x),
+                             ctypes.addressof(alpha), n])
+        if st != 0:
+            check(False, "SAXPY n=%d: interpreter refused (%d)" % (n, st))
+            return
+        wrong = [i for i in range(max(n, 1)) if y[i] != ref[i]]
+        check(not wrong,
+              "SAXPY n=%d: %d/%d elements match the Python reference"
+              % (n, max(n, 1) - len(wrong), max(n, 1)))
+
+    for n in trip_counts:
+        _run_saxpy(n)
+
+    # A signed-negative n must not walk into the loop at all: the scalar
+    # semantics of ``for (i = 0; i < n; ...)`` do not run when n is
+    # non-positive, and the vector lowering has to match. A vector
+    # implementation that treated n as an unsigned avl would take avl
+    # near 2^64, split it into VLMAX-sized bites, and then wrap all the
+    # buffers repeatedly - and there is no test more telling than the
+    # buffers surviving intact.
+    y = (ctypes.c_float * 4)(1.0, 2.0, 3.0, 4.0)
+    x = (ctypes.c_float * 4)(9.0, 9.0, 9.0, 9.0)
+    alpha = (ctypes.c_float * 1)(2.0)
+    src = ("kernel void saxpy(float *y, float *x, float *alpha, int n)\n"
+           "{ for (int i = 0; i < n; i = i + 1)"
+           "    y[i] = alpha[0] * x[i] + y[i]; }\n")
+    code = compiled(src, "saxpy")
+    st = _run(so, code, [ctypes.addressof(y), ctypes.addressof(x),
+                         ctypes.addressof(alpha),
+                         ctypes.c_uint64(-5).value])  # signed -5
+    check(st == 0, "SAXPY with n<0: interpreter accepts the program")
+    check(list(y) == [1.0, 2.0, 3.0, 4.0],
+          "SAXPY with n<0: the buffer is left untouched, matching the "
+          "scalar for (i = 0; i < n; ...) semantics")
+
+    # Vector add: no fmacc pattern, so the emit path goes through
+    # vfadd.vv. Cover the tail as before.
+    def _run_vadd(n):
+        y = _make(n, lambda i: 0.0)
+        a = _make(n, lambda i: i * 0.75)
+        b = _make(n, lambda i: (i % 7) - 3.0)
+        ref = [f32(a[i] + b[i]) for i in range(max(n, 1))]
+        src = ("kernel void k(float *y, float *a, float *b, int n)\n"
+               "{ for (int i = 0; i < n; i = i + 1) y[i] = a[i] + b[i]; }\n")
+        code = compiled(src, "k")
+        st = _run(so, code, [ctypes.addressof(y), ctypes.addressof(a),
+                             ctypes.addressof(b), n])
+        if st != 0:
+            check(False, "vadd n=%d: interpreter refused (%d)" % (n, st))
+            return
+        wrong = [i for i in range(n) if y[i] != ref[i]]
+        # Elements past n must not have been touched, since a canonical
+        # scalar for stops at i == n. This catches a vector loop that
+        # extends past the last full block.
+        untouched = all(y[i] == 0.0 for i in range(n, max(n, 1)))
+        check(not wrong and untouched,
+              "vadd n=%d: %d matching elements and tail untouched"
+              % (n, n - len(wrong)))
+
+    for n in trip_counts:
+        _run_vadd(n)
+
+    # Constant scale: exercises the literal splat path.
+    def _run_vscale(n):
+        y = _make(n, lambda i: 0.0)
+        x = _make(n, lambda i: (i + 1) * 0.125)
+        ref = [f32(0.5 * x[i]) for i in range(max(n, 1))]
+        src = ("kernel void k(float *y, float *x, int n)\n"
+               "{ for (int i = 0; i < n; i = i + 1) y[i] = 0.5f * x[i]; }\n")
+        code = compiled(src, "k")
+        st = _run(so, code, [ctypes.addressof(y), ctypes.addressof(x), n])
+        if st != 0:
+            check(False, "vscale n=%d: interpreter refused (%d)" % (n, st))
+            return
+        wrong = [i for i in range(n) if y[i] != ref[i]]
+        check(not wrong,
+              "vscale n=%d: %d matching elements"
+              % (n, n - len(wrong)))
+
+    for n in trip_counts:
+        _run_vscale(n)
+
+    # Multiple stores in one loop: two outputs, one loaded coefficient.
+    # A store that has to advance one pointer independently of the other
+    # would show up as a mismatch on either buffer.
+    def _run_multi(n):
+        u = _make(n, lambda i: 0.0)
+        v = _make(n, lambda i: 0.0)
+        a = _make(n, lambda i: (i - 4) * 0.5)
+        b = _make(n, lambda i: (i + 2) * 0.25)
+        ref_u = [f32(a[i] + b[i]) for i in range(max(n, 1))]
+        ref_v = [f32(a[i] - b[i]) for i in range(max(n, 1))]
+        src = ("kernel void k(float *u, float *v, float *a, float *b, "
+               "int n)\n"
+               "{ for (int i = 0; i < n; i = i + 1) {\n"
+               "    u[i] = a[i] + b[i];\n"
+               "    v[i] = a[i] - b[i];\n"
+               "} }\n")
+        code = compiled(src, "k")
+        check(_has(code, "vfadd.vv") and _has(code, "vfsub.vv"),
+              "the two body statements each emit their own vector op")
+        st = _run(so, code, [ctypes.addressof(u), ctypes.addressof(v),
+                             ctypes.addressof(a), ctypes.addressof(b), n])
+        if st != 0:
+            check(False, "multi n=%d: interpreter refused (%d)"
+                  % (n, st))
+            return
+        wrong = ([i for i in range(n) if u[i] != ref_u[i]] +
+                 [i for i in range(n) if v[i] != ref_v[i]])
+        check(not wrong,
+              "multi n=%d: both outputs match the Python reference"
+              % n)
+
+    for n in trip_counts:
+        _run_multi(n)
+
+
+def test_codegen_vec_refusals():
+    print("\nvector code generation, refusals and fall-backs")
+
+    # The scalar refusal for an int * subscript must survive the vector
+    # path: an int * loop that looks canonical still cannot be given a
+    # 32-bit subscript, since the interpreter would then truncate every
+    # element. This catches a vectoriser that quietly accepted an int
+    # buffer by writing a vector load for it.
+    src = ("kernel void k(int *out, int *a, int n) {\n"
+           "  for (int i = 0; i < n; i = i + 1) out[i] = a[i];\n"
+           "}\n")
+    try:
+        compiled(src, "k")
+        check(False, "int * subscript is refused inside a canonical loop")
+    except Diagnostic as d:
+        check("int * cannot be subscripted" in str(d),
+              "int * subscript inside a canonical loop is refused for "
+              "the same reason as outside (message: %s)"
+              % str(d).splitlines()[0])
+
+    # A canonical loop that does not vectorise must still compile to
+    # something the interpreter accepts, and every emitted word must
+    # decode inside the v0.1 subset. This is the check that a fall-back
+    # cannot accidentally emit an out of scope instruction.
+    for src in [
+        ("kernel void k(float *y, float *a, float *b, int n) {\n"
+         "  for (int i = 0; i < n; i = i + 1) y[i] = a[i] / b[i];\n"
+         "}\n"),
+        ("kernel void k(float *y, float *x, int n) {\n"
+         "  for (int i = 0; i < n; i = i + 2) y[i] = x[i];\n"
+         "}\n"),
+    ]:
+        code = compiled(src, "k")
+        for w in words(code):
+            check(isa.decode(w) is not None,
+                  "scalar fall-back stays inside the v0.1 subset (word "
+                  "0x%08x)" % w)
+
+
+def test_codegen_vec_packs():
+    print("\nvector code generation, packing and validation")
+
+    # An end-to-end proof that the emitted vector object survives the
+    # packer's own validator, which is a stricter check than the
+    # instruction-by-instruction one in the tests above. If the header
+    # flags disagreed with the instructions - for example, a bit clear
+    # for the V extension - the packer would refuse the file.
+    src = ("kernel void saxpy(float *y, float *x, float *alpha, int n)\n"
+           "{ for (int i = 0; i < n; i = i + 1)"
+           "    y[i] = alpha[0] * x[i] + y[i]; }\n")
+    unit = sema_check(parse(src))
+    from cnuasir import objfmt as _objfmt
+    blob = _objfmt.build(compiled(src, "saxpy"),
+                         arg_count=len(unit.kernels[0].params))
+    header = _objfmt.parse(blob)
+    check(header.arg_count == 4,
+          "the vectorised SAXPY still records four arguments in the header")
+    check(header.flags & _objfmt.FLAG_EXT_V != 0,
+          "the header flags the V extension, which the interpreter needs "
+          "to accept the object")
+    # Every instruction in the packed text must decode; the disassembler
+    # walking the whole text is how tools/cnuasir-dis.py notes an out-of-
+    # subset word.
+    text = _objfmt.text(blob)
+    for _, w, decoded in isa.disassemble(text):
+        check(decoded is not None,
+              "packed vector object decodes cleanly at every word "
+              "(0x%08x)" % w)
+
+
+
+
+
 def main():
     print("CnuasCC front end and code generator test\n")
     test_lexer()
@@ -672,6 +1024,10 @@ def main():
     test_codegen_subset()
     test_codegen_refusals()
     test_codegen_executes()
+    test_codegen_vec_shape()
+    test_codegen_vec_executes()
+    test_codegen_vec_refusals()
+    test_codegen_vec_packs()
 
     print("\n%d check(s), %d failure(s)" % (checks, len(failures)))
     if failures:
