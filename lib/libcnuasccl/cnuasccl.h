@@ -1,5 +1,5 @@
 /*
- * libcnuasccl - Cnuas collective communication library, version 0.1.
+ * libcnuasccl - Cnuas collective communication library, version 0.2.
  * SPDX-License-Identifier: GPL-2.0-or-later OR MIT
  *
  * Naming and calling convention mirror NCCL, with the "cnuasccl"
@@ -11,10 +11,15 @@
  * with no control plane and no fabric at all. The decisions behind that
  * and the prior art surveyed are in docs/CnuasCCL_Bootstrap_Design.md.
  *
- * v0.1 implements the bootstrap, the membership table and the
- * collectives named below over host buffers. Anything it cannot express
+ * v0.2 keeps the bootstrap for rank discovery, membership assembly and
+ * a per operation control barrier only. Collective payload bytes move
+ * over CnuasLink through a small injectable link transport, described
+ * in docs/CnuasCCL_Bootstrap_Design.md section 3 and encoded with the
+ * envelope defined in this header. Anything the library cannot express
  * it refuses with CNUASCCL_STATUS_NOT_SUPPORTED rather than quietly
- * computing something else.
+ * computing something else, and a communicator built without a link
+ * transport refuses every collective the same way rather than silently
+ * dropping back to the bootstrap channel.
  */
 #ifndef CNUASCCL_H
 #define CNUASCCL_H
@@ -27,7 +32,7 @@ extern "C" {
 #endif
 
 #define CNUASCCL_VERSION_MAJOR 0
-#define CNUASCCL_VERSION_MINOR 1
+#define CNUASCCL_VERSION_MINOR 2
 #define CNUASCCL_VERSION_PATCH 0
 
 /*
@@ -47,6 +52,22 @@ typedef enum {
 	CNUASCCL_STATUS_TIMEOUT        = 8,
 	CNUASCCL_STATUS_INTERNAL_ERROR = 9,
 	CNUASCCL_STATUS_NOT_SUPPORTED  = 10,
+	/*
+	 * Added for the CnuasLink payload transport. Each names a
+	 * distinct condition on the wire so a caller can distinguish
+	 * "malformed frame from a peer" from "one rank got out of step
+	 * with the others" without pattern matching on strings.
+	 */
+	CNUASCCL_STATUS_BAD_FRAME      = 11,	/* magic/version/length off */
+	CNUASCCL_STATUS_WRONG_COMM     = 12,	/* comm_id disagrees */
+	CNUASCCL_STATUS_WRONG_COLL     = 13,	/* coll_kind disagrees */
+	CNUASCCL_STATUS_WRONG_SEQ      = 14,	/* seq out of order */
+	CNUASCCL_STATUS_WRONG_SRC      = 15,	/* src_rank unexpected */
+	CNUASCCL_STATUS_WRONG_CHUNK    = 16,	/* chunk_idx/count wrong */
+	CNUASCCL_STATUS_DUPLICATE      = 17,	/* same chunk seen twice */
+	CNUASCCL_STATUS_MISSING_CHUNK  = 18,	/* a chunk never arrived */
+	CNUASCCL_STATUS_OVERFLOW       = 19,	/* peer sent more than declared */
+	CNUASCCL_STATUS_LINK_FAIL      = 20,	/* transport layer error */
 } cnuasccl_status_t;
 
 const char *cnuasccl_status_str(cnuasccl_status_t s);
@@ -90,21 +111,143 @@ struct cnuasccl_bootstrap {
 
 typedef struct cnuasccl_comm cnuasccl_comm_t;
 
+/* ------------------------------------------------------------------
+ * Link payload transport
+ *
+ * The interface CnuasCCL uses to move collective payload frames over
+ * the accelerator fabric. Kept behind a small vtable so the library
+ * can be tested off target, against a fake that implements the same
+ * semantics without a device. Version 0.2 deliberately exposes only
+ * this vtable: callers adapt cnuasdev_link_send / cnuasdev_link_recv
+ * or provide another transport. There is no convenience constructor
+ * in the delivered API.
+ *
+ * A NULL transport is a legal argument to cnuasccl_comm_init_rank_ex.
+ * The resulting communicator has full membership views and can be
+ * destroyed, but every collective returns NOT_SUPPORTED rather than
+ * silently falling back to the bootstrap channel. That is what makes a
+ * bootstrap only payload path detectable rather than merely slow.
+ *
+ * All entry points are blocking, and every error condition has its own
+ * status. There is no return code that means "something went wrong".
+ * ------------------------------------------------------------------ */
+
+struct cnuasccl_link_transport {
+	/*
+	 * Send one payload as a data frame with the specified destination.
+	 * The transport takes the source identifier from its own context;
+	 * a caller of this function neither knows nor cares which local
+	 * gpu_id is in use. dst_gpu is a fabric identifier, not a rank;
+	 * the collective layer resolves ranks to gpu_ids before calling.
+	 *
+	 * Must return NOT_SUPPORTED if the payload will not fit the fabric
+	 * maximum, not INVALID_VALUE: chunking is the collective layer's
+	 * job and it must be able to tell "impossible" from "too big".
+	 */
+	cnuasccl_status_t (*send)(void *context, uint16_t dst_gpu,
+				  const void *payload, size_t payload_bytes);
+
+	/*
+	 * Receive one payload with timeout_ms. On success writes at most
+	 * cap bytes into buf, sets *out_len to the number of bytes copied,
+	 * and *out_src_gpu to the sender's fabric identifier. Timeout is
+	 * reported as CNUASCCL_STATUS_TIMEOUT; anything else is a real
+	 * transport failure. cap of 0 or NULL buf is refused with
+	 * INVALID_VALUE.
+	 */
+	cnuasccl_status_t (*recv)(void *context, void *buf, size_t cap,
+				  uint32_t timeout_ms, size_t *out_len,
+				  uint16_t *out_src_gpu);
+
+	/*
+	 * Local fabric identifier. Called during communicator setup to
+	 * cross check that the gpu_id the caller passed to init_rank
+	 * matches the one the transport will send from.
+	 */
+	cnuasccl_status_t (*local_gpu)(void *context, uint16_t *out_gpu_id);
+
+	void *context;
+};
+
+/*
+ * The payload envelope written into every CnuasLink data frame that
+ * carries a collective. The envelope, not the CnuasLink frame header,
+ * is what makes payload demultiplexing deterministic: the fabric header
+ * carries only (src_gpu, dst_gpu, type) and a receive from any peer
+ * satisfies any waiting receive. The envelope adds (comm_id, seq,
+ * coll_kind, src_rank, dst_rank, chunk_index, chunk_count, chunk_bytes,
+ * total_bytes) and lets the receive path refuse a frame that does not
+ * belong to the collective it is running.
+ *
+ * The layout is fixed and little endian on the wire, so two ranks
+ * built by different compilers can agree on it. Every field is
+ * validated on decode; there is no field a peer can leave garbage in.
+ *
+ *    0  magic         u32  0x454C4343 ('C','C','L','E')
+ *    4  version       u8   1
+ *    5  coll_kind     u8   broadcast=1, allreduce=2, allgather=3
+ *    6  reserved      u16  0
+ *    8  comm_id       u32  per communicator nonce, negotiated at init
+ *   12  seq           u32  sequence number of this collective op
+ *   16  src_rank      u16  sender rank in the communicator
+ *   18  dst_rank      u16  0..n-1, or 0xFFFF for every rank
+ *   20  chunk_index   u32  0..chunk_count-1
+ *   24  chunk_count   u32  total chunks in this op
+ *   28  chunk_bytes   u32  payload bytes in this chunk
+ *   32  total_bytes   u64  total payload bytes across all chunks
+ *   40  payload       ...
+ */
+#define CNUASCCL_ENVELOPE_MAGIC 0x454C4343u	/* "CCLE" */
+#define CNUASCCL_ENVELOPE_BYTES 40u
+#define CNUASCCL_ENVELOPE_VERSION 1u
+
+typedef enum {
+	CNUASCCL_COLL_BROADCAST   = 1,
+	CNUASCCL_COLL_ALL_REDUCE  = 2,
+	CNUASCCL_COLL_ALL_GATHER  = 3,
+} cnuasccl_coll_kind_t;
+
+#define CNUASCCL_RANK_ALL 0xFFFFu
+
 /*
  * Build a communicator. gpu_id is this rank's fabric identifier, which
  * is assigned out of band and can be read with cnuasdev_link_id.
  *
- * One allgather of a CNUASCCL_RECORD_BYTES record per rank is enough to
- * build the whole membership table, so this makes exactly one call to
- * boot->allgather.
+ * The bootstrap is called exactly twice, once to allgather the
+ * membership record and once to allgather a per-communicator nonce that
+ * becomes the comm_id used to demultiplex fabric traffic. Neither call
+ * carries collective payload; both are control plane.
+ *
+ * When transport is NULL the resulting communicator supports every
+ * membership view but refuses every collective with NOT_SUPPORTED. A
+ * bootstrap only build cannot pass a test that reaches a collective.
  *
  * On any failure *out is left NULL and nothing is allocated.
+ */
+cnuasccl_status_t cnuasccl_comm_init_rank_ex(cnuasccl_comm_t **out,
+			const struct cnuasccl_bootstrap *boot,
+			uint16_t gpu_id,
+			const struct cnuasccl_link_transport *transport);
+
+/*
+ * The v0.1 signature, retained for source compatibility. Equivalent to
+ * cnuasccl_comm_init_rank_ex with a NULL transport, so it builds a
+ * communicator whose collectives will refuse rather than silently
+ * dropping to bootstrap. Callers that want payload over CnuasLink must
+ * use the _ex form and supply a transport.
  */
 cnuasccl_status_t cnuasccl_comm_init_rank(cnuasccl_comm_t **out,
 			const struct cnuasccl_bootstrap *boot,
 			uint16_t gpu_id);
 
 void cnuasccl_comm_destroy(cnuasccl_comm_t *comm);
+
+/*
+ * The comm_id the communicator negotiated. Exposed for tests and for
+ * diagnostics; a caller that wants to check that two ends of a job are
+ * on the same communicator has a value to compare.
+ */
+uint32_t cnuasccl_comm_id(const cnuasccl_comm_t *comm);
 
 /* ------------------------------------------------------------------
  * Membership
