@@ -4,7 +4,7 @@ LDFLAGS ?=
 LIBS    := -lm
 
 LIB_NAME    := libcnuasccl
-SO_VERSION  := 0.1.0
+SO_VERSION  := 0.2.0
 SO_MAJOR    := 0
 SO_NAME     := $(LIB_NAME).so.$(SO_MAJOR)
 SO_REAL     := $(LIB_NAME).so.$(SO_VERSION)
@@ -14,7 +14,7 @@ PREFIX  ?= /usr/local
 LIBDIR  ?= $(PREFIX)/lib
 INCDIR  ?= $(PREFIX)/include/cnuas
 
-SRCS := cnuasccl_bootstrap.c cnuasccl_coll.c
+SRCS := cnuasccl_bootstrap.c cnuasccl_coll.c cnuasccl_frame.c
 OBJS := $(SRCS:.c=.o)
 
 all: $(SO_REAL) $(SO_NAME) $(SO_LINK)
