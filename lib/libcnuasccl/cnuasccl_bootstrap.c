@@ -10,9 +10,17 @@
  * struct. Two ranks can be separate processes built by separate
  * compilers, so relying on the host's idea of struct layout would work
  * right up until it did not.
+ *
+ * v0.2 makes two allgather calls during setup rather than one: the
+ * first exchanges the membership record as before, the second
+ * exchanges a per rank nonce that combines into the communicator's
+ * comm_id. Both are control plane. No collective payload byte moves
+ * over the bootstrap channel.
  */
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
 
 #include "cnuasccl.h"
 #include "cnuasccl_priv.h"
@@ -37,6 +45,16 @@ const char *cnuasccl_status_str(cnuasccl_status_t s)
 	case CNUASCCL_STATUS_TIMEOUT:        return "timed out";
 	case CNUASCCL_STATUS_INTERNAL_ERROR: return "internal error";
 	case CNUASCCL_STATUS_NOT_SUPPORTED:  return "not supported";
+	case CNUASCCL_STATUS_BAD_FRAME:      return "malformed collective frame";
+	case CNUASCCL_STATUS_WRONG_COMM:     return "collective frame for a different communicator";
+	case CNUASCCL_STATUS_WRONG_COLL:     return "collective frame of the wrong kind";
+	case CNUASCCL_STATUS_WRONG_SEQ:      return "collective frame with the wrong sequence number";
+	case CNUASCCL_STATUS_WRONG_SRC:      return "collective frame from an unexpected source";
+	case CNUASCCL_STATUS_WRONG_CHUNK:    return "collective frame with a wrong chunk index or count";
+	case CNUASCCL_STATUS_DUPLICATE:      return "duplicate collective frame";
+	case CNUASCCL_STATUS_MISSING_CHUNK:  return "a collective chunk never arrived";
+	case CNUASCCL_STATUS_OVERFLOW:       return "peer sent more bytes than declared";
+	case CNUASCCL_STATUS_LINK_FAIL:      return "link transport failed";
 	}
 	return "unknown status";
 }
@@ -118,12 +136,41 @@ cnuasccl_status_t cnuasccl_record_decode(const uint8_t *in, uint16_t *out_gpu,
  * Communicator setup
  * ------------------------------------------------------------------ */
 
-cnuasccl_status_t cnuasccl_comm_init_rank(cnuasccl_comm_t **out,
-					  const struct cnuasccl_bootstrap *boot,
-					  uint16_t gpu_id)
+/* A per rank nonce, XORed at every rank to produce the comm_id. The
+ * value each rank contributes is opaque; the only property that
+ * matters is that peers built at the same time on different machines
+ * do not agree on it by accident, so two overlapping communicators
+ * end up with distinct comm_ids with high probability. */
+static uint32_t local_nonce(int rank, uint16_t gpu_id)
+{
+	struct timespec ts;
+	uint32_t v;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+		ts.tv_nsec = 0;
+
+	v  = (uint32_t)ts.tv_nsec;
+	v ^= (uint32_t)((uint64_t)ts.tv_sec << 12);
+	v ^= (uint32_t)((uint32_t)rank + 1u) * 2654435761u;
+	v ^= (uint32_t)gpu_id * 40503u;
+	v ^= (uint32_t)getpid();
+	/* Fold zero away: a zero comm_id would be indistinguishable from
+	 * "uninitialised" in a diagnostic, and the XOR would be a no op
+	 * from a rank that contributed zero. */
+	if (v == 0u)
+		v = 0x9E3779B9u ^ (uint32_t)rank ^ (uint32_t)gpu_id;
+	return v;
+}
+
+cnuasccl_status_t cnuasccl_comm_init_rank_ex(cnuasccl_comm_t **out,
+			const struct cnuasccl_bootstrap *boot,
+			uint16_t gpu_id,
+			const struct cnuasccl_link_transport *transport)
 {
 	uint8_t mine[CNUASCCL_RECORD_BYTES];
 	uint8_t *gathered = NULL;
+	uint32_t *nonces = NULL;
+	uint32_t my_nonce, comm_id;
 	cnuasccl_comm_t *comm = NULL;
 	cnuasccl_status_t st;
 	int i, j;
@@ -144,6 +191,24 @@ cnuasccl_status_t cnuasccl_comm_init_rank(cnuasccl_comm_t **out,
 	 * switch forwarding table. */
 	if (gpu_id == CCL_GPU_INVALID || gpu_id == CCL_GPU_BROADCAST)
 		return CNUASCCL_STATUS_INVALID_VALUE;
+
+	/* If a transport is offered, cross check the local gpu_id it will
+	 * send from against what the caller declared. A mismatch here
+	 * catches a common configuration bug at init time rather than as
+	 * frames the switch silently discards. */
+	if (transport != NULL) {
+		uint16_t link_gpu = 0;
+
+		if (transport->send == NULL || transport->recv == NULL ||
+		    transport->local_gpu == NULL)
+			return CNUASCCL_STATUS_INVALID_VALUE;
+
+		st = transport->local_gpu(transport->context, &link_gpu);
+		if (st != CNUASCCL_STATUS_SUCCESS)
+			return st;
+		if (link_gpu != gpu_id)
+			return CNUASCCL_STATUS_INVALID_VALUE;
+	}
 
 	gathered = calloc((size_t)boot->n_ranks, CNUASCCL_RECORD_BYTES);
 	if (gathered == NULL)
@@ -169,6 +234,22 @@ cnuasccl_status_t cnuasccl_comm_init_rank(cnuasccl_comm_t **out,
 	comm->boot    = *boot;
 	comm->members = calloc((size_t)boot->n_ranks, sizeof(*comm->members));
 	if (comm->members == NULL) {
+		free(comm);
+		free(gathered);
+		return CNUASCCL_STATUS_ALLOC_FAILED;
+	}
+
+	/*
+	 * Two per source FIFOs, one head and one tail per peer, are set
+	 * to NULL until the first frame is enqueued. Allocated at the
+	 * same time as members so a failed init frees them together.
+	 */
+	comm->pending_head = calloc((size_t)boot->n_ranks, sizeof(*comm->pending_head));
+	comm->pending_tail = calloc((size_t)boot->n_ranks, sizeof(*comm->pending_tail));
+	if (comm->pending_head == NULL || comm->pending_tail == NULL) {
+		free(comm->pending_head);
+		free(comm->pending_tail);
+		free(comm->members);
 		free(comm);
 		free(gathered);
 		return CNUASCCL_STATUS_ALLOC_FAILED;
@@ -224,6 +305,43 @@ cnuasccl_status_t cnuasccl_comm_init_rank(cnuasccl_comm_t **out,
 	}
 
 	free(gathered);
+	gathered = NULL;
+
+	/*
+	 * Second allgather: distribute the per rank nonce. Every rank
+	 * XORs the result into a single comm_id, so every rank ends up
+	 * with the same identifier regardless of the input order. This
+	 * is control plane, not payload: four bytes per rank.
+	 */
+	nonces = calloc((size_t)boot->n_ranks, sizeof(*nonces));
+	if (nonces == NULL) {
+		st = CNUASCCL_STATUS_ALLOC_FAILED;
+		goto fail;
+	}
+	my_nonce = local_nonce(boot->rank, gpu_id);
+	st = boot->allgather(&my_nonce, nonces, sizeof(my_nonce),
+			     boot->context);
+	if (st != CNUASCCL_STATUS_SUCCESS) {
+		free(nonces);
+		st = CNUASCCL_STATUS_BOOTSTRAP_FAIL;
+		goto fail;
+	}
+	comm_id = 0;
+	for (i = 0; i < boot->n_ranks; i++)
+		comm_id ^= nonces[i];
+	if (comm_id == 0u)
+		comm_id = 0xA5A5A5A5u ^ my_nonce;
+	free(nonces);
+	comm->comm_id = comm_id;
+	comm->next_seq = 0;
+
+	if (transport != NULL) {
+		comm->transport = *transport;
+		comm->has_transport = 1;
+	} else {
+		comm->has_transport = 0;
+	}
+
 	*out = comm;
 	return CNUASCCL_STATUS_SUCCESS;
 
@@ -234,10 +352,41 @@ fail:
 	return st;
 }
 
+cnuasccl_status_t cnuasccl_comm_init_rank(cnuasccl_comm_t **out,
+					  const struct cnuasccl_bootstrap *boot,
+					  uint16_t gpu_id)
+{
+	return cnuasccl_comm_init_rank_ex(out, boot, gpu_id, NULL);
+}
+
+uint32_t cnuasccl_comm_id(const cnuasccl_comm_t *comm)
+{
+	return comm != NULL ? comm->comm_id : 0u;
+}
+
 void cnuasccl_comm_destroy(cnuasccl_comm_t *comm)
 {
+	int i;
+
 	if (comm == NULL)
 		return;
+	/* Drain the per source FIFOs. Anything left is a peer that
+	 * outran us; drop the bytes on shutdown. */
+	if (comm->pending_head != NULL) {
+		for (i = 0; i < comm->n_ranks; i++) {
+			struct cnuasccl_pending *p = comm->pending_head[i];
+
+			while (p != NULL) {
+				struct cnuasccl_pending *n = p->next;
+
+				free(p->bytes);
+				free(p);
+				p = n;
+			}
+		}
+		free(comm->pending_head);
+	}
+	free(comm->pending_tail);
 	free(comm->members);
 	free(comm);
 }
