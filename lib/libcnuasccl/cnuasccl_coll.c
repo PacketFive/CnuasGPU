@@ -553,6 +553,7 @@ cnuasccl_status_t cnuasccl_all_gather(const void *sendbuf, void *recvbuf,
 {
 	size_t esz, bytes;
 	cnuasccl_status_t st;
+	uint32_t seq;
 
 	if (comm == NULL || sendbuf == NULL || recvbuf == NULL)
 		return CNUASCCL_STATUS_INVALID_VALUE;
@@ -566,11 +567,22 @@ cnuasccl_status_t cnuasccl_all_gather(const void *sendbuf, void *recvbuf,
 		return CNUASCCL_STATUS_INVALID_VALUE;
 	bytes = count * esz;
 
-	st = comm_allgather_bytes(comm, sendbuf, recvbuf, bytes);
+	if (comm->n_ranks == 1) {
+		if (sendbuf != recvbuf)
+			memcpy(recvbuf, sendbuf, bytes);
+		return CNUASCCL_STATUS_SUCCESS;
+	}
+
+	st = check_have_transport(comm);
 	if (st != CNUASCCL_STATUS_SUCCESS)
-		return st == CNUASCCL_STATUS_NOT_SUPPORTED
-			   ? st : CNUASCCL_STATUS_UNREACHABLE;
-	return CNUASCCL_STATUS_SUCCESS;
+		return st;
+
+	if (bytes > SIZE_MAX / (size_t)comm->n_ranks)
+		return CNUASCCL_STATUS_INVALID_VALUE;
+
+	seq = ++comm->next_seq;
+	return all_gather_over_link(comm, sendbuf, recvbuf, bytes, seq,
+				    CNUASCCL_COLL_ALL_GATHER);
 }
 
 cnuasccl_status_t cnuasccl_broadcast(const void *sendbuf, void *recvbuf,
@@ -578,8 +590,8 @@ cnuasccl_status_t cnuasccl_broadcast(const void *sendbuf, void *recvbuf,
 				     int root, cnuasccl_comm_t *comm)
 {
 	size_t esz, bytes;
-	uint8_t *scratch;
 	cnuasccl_status_t st;
+	uint32_t seq;
 
 	if (comm == NULL || recvbuf == NULL)
 		return CNUASCCL_STATUS_INVALID_VALUE;
@@ -587,9 +599,6 @@ cnuasccl_status_t cnuasccl_broadcast(const void *sendbuf, void *recvbuf,
 		return CNUASCCL_STATUS_INVALID_VALUE;
 	if (root < 0 || root >= comm->n_ranks)
 		return CNUASCCL_STATUS_INVALID_VALUE;
-	/* Only the root reads sendbuf, so only the root has to supply
-	 * one. Requiring it everywhere would force callers to allocate a
-	 * buffer they never fill. */
 	if (comm->rank == root && sendbuf == NULL)
 		return CNUASCCL_STATUS_INVALID_VALUE;
 	if (count == 0)
@@ -606,41 +615,12 @@ cnuasccl_status_t cnuasccl_broadcast(const void *sendbuf, void *recvbuf,
 		return CNUASCCL_STATUS_SUCCESS;
 	}
 
-	if (bytes > SIZE_MAX / (size_t)comm->n_ranks)
-		return CNUASCCL_STATUS_INVALID_VALUE;
+	st = check_have_transport(comm);
+	if (st != CNUASCCL_STATUS_SUCCESS)
+		return st;
 
-	scratch = malloc(bytes * (size_t)comm->n_ranks);
-	if (scratch == NULL)
-		return CNUASCCL_STATUS_ALLOC_FAILED;
-
-	/*
-	 * Non root ranks have nothing to contribute but the allgather
-	 * takes a contribution from everyone, so they send zeroes. The
-	 * alternative, a channel primitive that only some ranks call,
-	 * would not be an allgather.
-	 */
-	if (comm->rank == root) {
-		st = comm_allgather_bytes(comm, sendbuf, scratch, bytes);
-	} else {
-		uint8_t *filler = calloc(1, bytes);
-
-		if (filler == NULL) {
-			free(scratch);
-			return CNUASCCL_STATUS_ALLOC_FAILED;
-		}
-		st = comm_allgather_bytes(comm, filler, scratch, bytes);
-		free(filler);
-	}
-
-	if (st != CNUASCCL_STATUS_SUCCESS) {
-		free(scratch);
-		return st == CNUASCCL_STATUS_NOT_SUPPORTED
-			   ? st : CNUASCCL_STATUS_UNREACHABLE;
-	}
-
-	memcpy(recvbuf, scratch + (size_t)root * bytes, bytes);
-	free(scratch);
-	return CNUASCCL_STATUS_SUCCESS;
+	seq = ++comm->next_seq;
+	return broadcast_over_link(comm, sendbuf, recvbuf, bytes, root, seq);
 }
 
 cnuasccl_status_t cnuasccl_all_reduce(const void *sendbuf, void *recvbuf,
