@@ -631,6 +631,7 @@ cnuasccl_status_t cnuasccl_all_reduce(const void *sendbuf, void *recvbuf,
 	size_t esz, bytes;
 	uint8_t *scratch;
 	cnuasccl_status_t st;
+	uint32_t seq;
 	int i;
 
 	if (comm == NULL || sendbuf == NULL || recvbuf == NULL)
@@ -651,6 +652,10 @@ cnuasccl_status_t cnuasccl_all_reduce(const void *sendbuf, void *recvbuf,
 		return CNUASCCL_STATUS_SUCCESS;
 	}
 
+	st = check_have_transport(comm);
+	if (st != CNUASCCL_STATUS_SUCCESS)
+		return st;
+
 	if (bytes > SIZE_MAX / (size_t)comm->n_ranks)
 		return CNUASCCL_STATUS_INVALID_VALUE;
 
@@ -658,11 +663,12 @@ cnuasccl_status_t cnuasccl_all_reduce(const void *sendbuf, void *recvbuf,
 	if (scratch == NULL)
 		return CNUASCCL_STATUS_ALLOC_FAILED;
 
-	st = comm_allgather_bytes(comm, sendbuf, scratch, bytes);
+	seq = ++comm->next_seq;
+	st = all_gather_over_link(comm, sendbuf, scratch, bytes, seq,
+				  CNUASCCL_COLL_ALL_REDUCE);
 	if (st != CNUASCCL_STATUS_SUCCESS) {
 		free(scratch);
-		return st == CNUASCCL_STATUS_NOT_SUPPORTED
-			   ? st : CNUASCCL_STATUS_UNREACHABLE;
+		return st;
 	}
 
 	/*
@@ -670,12 +676,7 @@ cnuasccl_status_t cnuasccl_all_reduce(const void *sendbuf, void *recvbuf,
 	 * rank 0's contribution rather than from the local one. Floating
 	 * point addition is not associative, so a per rank order would
 	 * give per rank answers, and an allreduce whose result depends
-	 * on who is asking is not an allreduce. This is the same
-	 * guarantee NCCL and MPI make.
-	 *
-	 * recvbuf is written only after the copy, so in place callers
-	 * passing sendbuf == recvbuf are safe: sendbuf was consumed by
-	 * the allgather above.
+	 * on who is asking is not an allreduce.
 	 */
 	memcpy(recvbuf, scratch, bytes);
 	for (i = 1; i < comm->n_ranks; i++) {
