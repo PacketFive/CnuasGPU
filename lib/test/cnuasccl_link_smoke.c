@@ -434,3 +434,311 @@ static uint64_t fake_switch_bytes_sent(struct fake_switch *sw)
  * incremented for every byte the callback moves.
  * ------------------------------------------------------------------ */
 
+struct boot_shared {
+	pthread_mutex_t  lock;
+	pthread_cond_t   cv;
+	int              n_ranks;
+	int              arrived;
+	int              departed;
+	unsigned         generation;
+	unsigned char   *staging;
+	size_t           stride;
+
+	uint64_t bytes_moved;
+	uint64_t calls_made;
+};
+
+struct boot_ctx {
+	struct boot_shared *shared;
+	int                 rank;
+};
+
+static cnuasccl_status_t boot_allgather(const void *send, void *recv,
+					size_t bytes, void *context)
+{
+	struct boot_ctx *ctx = context;
+	struct boot_shared *s = ctx->shared;
+	unsigned my_gen;
+
+	pthread_mutex_lock(&s->lock);
+	s->bytes_moved += (uint64_t)bytes * (uint64_t)s->n_ranks;
+	s->calls_made++;
+
+	if (s->staging == NULL || s->stride != bytes) {
+		free(s->staging);
+		s->stride = bytes;
+		s->staging = calloc((size_t)s->n_ranks, bytes);
+		if (s->staging == NULL) {
+			pthread_mutex_unlock(&s->lock);
+			return CNUASCCL_STATUS_ALLOC_FAILED;
+		}
+	}
+	memcpy(s->staging + (size_t)ctx->rank * bytes, send, bytes);
+
+	my_gen = s->generation;
+	if (++s->arrived == s->n_ranks) {
+		s->arrived = 0;
+		s->generation++;
+		pthread_cond_broadcast(&s->cv);
+	} else {
+		while (s->generation == my_gen)
+			pthread_cond_wait(&s->cv, &s->lock);
+	}
+
+	memcpy(recv, s->staging, (size_t)s->n_ranks * bytes);
+
+	my_gen = s->generation;
+	if (++s->departed == s->n_ranks) {
+		s->departed = 0;
+		s->generation++;
+		pthread_cond_broadcast(&s->cv);
+	} else {
+		while (s->generation == my_gen)
+			pthread_cond_wait(&s->cv, &s->lock);
+	}
+	pthread_mutex_unlock(&s->lock);
+	return CNUASCCL_STATUS_SUCCESS;
+}
+
+static void boot_init(struct boot_shared *s, int n_ranks)
+{
+	memset(s, 0, sizeof(*s));
+	pthread_mutex_init(&s->lock, NULL);
+	pthread_cond_init(&s->cv, NULL);
+	s->n_ranks = n_ranks;
+}
+
+static void boot_fini(struct boot_shared *s)
+{
+	free(s->staging);
+	pthread_mutex_destroy(&s->lock);
+	pthread_cond_destroy(&s->cv);
+}
+
+/* ------------------------------------------------------------------
+ * Per rank worker: bootstrap, run one round of every collective,
+ * report the outcome and byte counts. Reused by several tests.
+ * ------------------------------------------------------------------ */
+
+#define NRANKS   4
+#define COUNT_S  8
+
+struct round_arg {
+	struct boot_shared *boot_shared;
+	struct fake_switch *sw;
+	int      rank;
+	uint16_t gpu_id;
+
+	cnuasccl_status_t init_status;
+	cnuasccl_status_t bcast_status;
+	cnuasccl_status_t reduce_status;
+	cnuasccl_status_t gather_status;
+
+	int n_rounds;
+
+	int      root;
+	float    contrib[COUNT_S];
+	float    bcast_out[COUNT_S];
+	float    reduce_out[COUNT_S];
+	float    gather_out[NRANKS * COUNT_S];
+
+	uint32_t comm_id_seen;
+	int      size_seen;
+
+	uint64_t link_bytes_sent;
+	uint64_t link_bytes_recv;
+	uint64_t link_frames_sent;
+	uint64_t link_frames_recv;
+};
+
+static void *round_worker(void *argp)
+{
+	struct round_arg *a = argp;
+	struct boot_ctx bctx = { a->boot_shared, a->rank };
+	struct fake_ctx tctx;
+	struct cnuasccl_bootstrap boot;
+	struct cnuasccl_link_transport tr;
+	cnuasccl_comm_t *comm = NULL;
+	int i, k;
+
+	memset(&tctx, 0, sizeof(tctx));
+	tctx.sw = a->sw;
+	tctx.gpu_id = a->gpu_id;
+
+	memset(&tr, 0, sizeof(tr));
+	tr.send      = fake_send;
+	tr.recv      = fake_recv;
+	tr.local_gpu = fake_local_gpu;
+	tr.context   = &tctx;
+
+	boot.allgather = boot_allgather;
+	boot.context   = &bctx;
+	boot.n_ranks   = NRANKS;
+	boot.rank      = a->rank;
+
+	a->init_status = cnuasccl_comm_init_rank_ex(&comm, &boot,
+						    a->gpu_id, &tr);
+	if (a->init_status != CNUASCCL_STATUS_SUCCESS)
+		return NULL;
+
+	a->comm_id_seen = cnuasccl_comm_id(comm);
+	a->size_seen    = cnuasccl_comm_size(comm);
+
+	for (i = 0; i < COUNT_S; i++)
+		a->contrib[i] = (float)((a->rank + 1) * (i + 1));
+
+	for (k = 0; k < a->n_rounds; k++) {
+		a->reduce_status = cnuasccl_all_reduce(a->contrib,
+			a->reduce_out, COUNT_S, CNUASCCL_FLOAT32,
+			CNUASCCL_SUM, comm);
+		if (a->reduce_status != CNUASCCL_STATUS_SUCCESS)
+			break;
+
+		for (i = 0; i < COUNT_S; i++)
+			a->bcast_out[i] = (a->rank == a->root)
+				? (float)(1000 + i) : 0.0f;
+		a->bcast_status = cnuasccl_broadcast(a->bcast_out,
+			a->bcast_out, COUNT_S, CNUASCCL_FLOAT32,
+			a->root, comm);
+		if (a->bcast_status != CNUASCCL_STATUS_SUCCESS)
+			break;
+
+		a->gather_status = cnuasccl_all_gather(a->contrib,
+			a->gather_out, COUNT_S, CNUASCCL_FLOAT32, comm);
+		if (a->gather_status != CNUASCCL_STATUS_SUCCESS)
+			break;
+	}
+
+	a->link_bytes_sent   = tctx.bytes_sent;
+	a->link_bytes_recv   = tctx.bytes_recv;
+	a->link_frames_sent  = tctx.frames_sent;
+	a->link_frames_recv  = tctx.frames_recv;
+
+	cnuasccl_comm_destroy(comm);
+	return NULL;
+}
+
+/* ------------------------------------------------------------------
+ * Tests
+ * ------------------------------------------------------------------ */
+
+static void test_envelope_wire(void)
+{
+	uint8_t buf[128];
+	long n;
+	struct cnuasccl_envelope env;
+	cnuasccl_status_t st;
+	static const uint8_t want[CNUASCCL_ENVELOPE_BYTES] = {
+		0x43, 0x43, 0x4C, 0x45, /* magic "CCLE" */
+		0x01,                    /* version */
+		0x02,                    /* coll_kind = all reduce */
+		0x00, 0x00,              /* reserved */
+		0xEF, 0xBE, 0xAD, 0xDE,  /* comm_id 0xDEADBEEF */
+		0x07, 0x00, 0x00, 0x00,  /* seq 7 */
+		0x02, 0x00,              /* src_rank 2 */
+		0xFF, 0xFF,              /* dst_rank all */
+		0x00, 0x00, 0x00, 0x00,  /* chunk_index 0 */
+		0x03, 0x00, 0x00, 0x00,  /* chunk_count 3 */
+		0x04, 0x00, 0x00, 0x00,  /* chunk_bytes 4 */
+		0x0C, 0x00, 0x00, 0x00,  /* total_bytes lo */
+		0x00, 0x00, 0x00, 0x00,  /* total_bytes hi */
+	};
+
+	puts("envelope wire format");
+
+	n = cnuasccl_envelope_encode(buf, sizeof(buf),
+		CNUASCCL_COLL_ALL_REDUCE, 0xDEADBEEFu, 7u, 2u,
+		CNUASCCL_RANK_ALL, 0u, 3u, 4u, 12ull,
+		"ABCD", 4u);
+	check_status(n, (long)(CNUASCCL_ENVELOPE_BYTES + 4),
+		     "encode returns envelope+payload length");
+	check(memcmp(buf, want, sizeof(want)) == 0,
+	      "encoded envelope bytes match the wire layout exactly");
+	check(memcmp(buf + CNUASCCL_ENVELOPE_BYTES, "ABCD", 4) == 0,
+	      "payload follows the envelope untouched");
+
+	st = cnuasccl_envelope_decode(buf, (size_t)n, &env);
+	check_status(st, CNUASCCL_STATUS_SUCCESS, "well formed envelope decodes");
+	check(env.comm_id == 0xDEADBEEFu && env.seq == 7u &&
+	      env.src_rank == 2u && env.dst_rank == 0xFFFFu &&
+	      env.chunk_index == 0u && env.chunk_count == 3u &&
+	      env.chunk_bytes == 4u && env.total_bytes == 12ull,
+	      "every field survives round trip");
+	check(env.payload && memcmp(env.payload, "ABCD", 4) == 0,
+	      "decode points at the payload, does not copy");
+
+	/* Refusal paths, each with its own status. */
+	buf[0] ^= 0xFFu;
+	check_status(cnuasccl_envelope_decode(buf, (size_t)n, &env),
+		     CNUASCCL_STATUS_BAD_FRAME, "bad magic is refused");
+	buf[0] ^= 0xFFu;
+
+	buf[4] = 99;
+	check_status(cnuasccl_envelope_decode(buf, (size_t)n, &env),
+		     CNUASCCL_STATUS_BAD_FRAME, "unknown envelope version is refused");
+	buf[4] = 1;
+
+	buf[5] = 0;
+	check_status(cnuasccl_envelope_decode(buf, (size_t)n, &env),
+		     CNUASCCL_STATUS_BAD_FRAME, "coll_kind of 0 is refused");
+	buf[5] = 42;
+	check_status(cnuasccl_envelope_decode(buf, (size_t)n, &env),
+		     CNUASCCL_STATUS_BAD_FRAME, "unknown coll_kind is refused");
+	buf[5] = 2;
+
+	buf[6] = 1;
+	check_status(cnuasccl_envelope_decode(buf, (size_t)n, &env),
+		     CNUASCCL_STATUS_BAD_FRAME, "non zero reserved is refused");
+	buf[6] = 0;
+
+	/* Length mismatch: declare more chunk_bytes than are actually
+	 * present. */
+	buf[28] = 5;
+	check_status(cnuasccl_envelope_decode(buf, (size_t)n, &env),
+		     CNUASCCL_STATUS_BAD_FRAME,
+		     "chunk_bytes disagreeing with frame length is refused");
+	buf[28] = 4;
+
+	/* chunk_index >= chunk_count. */
+	buf[20] = 3;
+	check_status(cnuasccl_envelope_decode(buf, (size_t)n, &env),
+		     CNUASCCL_STATUS_BAD_FRAME,
+		     "chunk_index >= chunk_count is refused");
+	buf[20] = 0;
+
+	/* Envelope shorter than the fixed header. */
+	check_status(cnuasccl_envelope_decode(buf, CNUASCCL_ENVELOPE_BYTES - 1,
+					     &env),
+		     CNUASCCL_STATUS_BAD_FRAME,
+		     "envelope shorter than the fixed header is refused");
+}
+
+static uint16_t default_gpu_ids[NRANKS] = { 101, 102, 103, 104 };
+
+static void reset_args(struct round_arg *args, struct boot_shared *bs,
+		       struct fake_switch *sw, int n_rounds, int root)
+{
+	int i;
+
+	for (i = 0; i < NRANKS; i++) {
+		memset(&args[i], 0, sizeof(args[i]));
+		args[i].boot_shared = bs;
+		args[i].sw          = sw;
+		args[i].rank        = i;
+		args[i].gpu_id      = default_gpu_ids[i];
+		args[i].n_rounds    = n_rounds;
+		args[i].root        = root;
+	}
+}
+
+static void run_round_group(struct round_arg *args)
+{
+	pthread_t th[NRANKS];
+	int i;
+
+	for (i = 0; i < NRANKS; i++)
+		pthread_create(&th[i], NULL, round_worker, &args[i]);
+	for (i = 0; i < NRANKS; i++)
+		pthread_join(th[i], NULL);
+}
+
