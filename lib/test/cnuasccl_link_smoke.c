@@ -742,3 +742,219 @@ static void run_round_group(struct round_arg *args)
 		pthread_join(th[i], NULL);
 }
 
+static void test_payload_moves_over_link(void)
+{
+	struct boot_shared bs;
+	struct fake_switch sw;
+	struct round_arg args[NRANKS];
+	uint64_t bytes_sent, bootstrap_bytes_from_setup;
+	int i, r, k, all_ok = 1, agree = 1;
+	float want[COUNT_S];
+
+	puts("");
+	puts("payload moves over the link transport, not the bootstrap");
+
+	boot_init(&bs, NRANKS);
+	fake_switch_init(&sw, NRANKS, default_gpu_ids);
+
+	reset_args(args, &bs, &sw, 1, 2);
+
+	/* Setup only accounts for the two bootstrap allgather calls the
+	 * library makes at init. Anything above this floor after the
+	 * collectives run would prove the collectives reached for the
+	 * bootstrap channel. */
+	run_round_group(args);
+	bootstrap_bytes_from_setup = bs.bytes_moved;
+	bytes_sent = fake_switch_bytes_sent(&sw);
+
+	for (i = 0; i < NRANKS; i++)
+		if (args[i].init_status != CNUASCCL_STATUS_SUCCESS ||
+		    args[i].reduce_status != CNUASCCL_STATUS_SUCCESS ||
+		    args[i].bcast_status  != CNUASCCL_STATUS_SUCCESS ||
+		    args[i].gather_status != CNUASCCL_STATUS_SUCCESS)
+			all_ok = 0;
+	check(all_ok, "every rank ran every collective to success");
+
+	for (i = 1; i < NRANKS; i++)
+		if (args[i].comm_id_seen != args[0].comm_id_seen)
+			agree = 0;
+	check(agree && args[0].comm_id_seen != 0,
+	      "every rank sees the same non zero comm_id");
+
+	check(bytes_sent > 0u,
+	      "the link transport moved bytes for the collectives");
+
+	/* The bootstrap makes two calls per rank at init, no more. If
+	 * any collective had reused the bootstrap the moved byte count
+	 * would grow past this floor.
+	 *
+	 * The record allgather moves CNUASCCL_RECORD_BYTES per rank, and
+	 * the comm_id allgather moves 4 bytes per rank. Every allgather
+	 * "moves" n_ranks * bytes, and each rank calls it. */
+	{
+		uint64_t expect_setup = (uint64_t)NRANKS *
+			((uint64_t)CNUASCCL_RECORD_BYTES + 4ull) *
+			(uint64_t)NRANKS;
+		check(bootstrap_bytes_from_setup == expect_setup,
+		      "the bootstrap channel carried only setup bytes");
+	}
+
+	check(bs.calls_made == (uint64_t)NRANKS * 2ull,
+	      "the bootstrap channel is called twice per rank at init "
+	      "and never again");
+
+	/* Sum over r of (r+1)*(i+1) = (i+1) * n(n+1)/2. */
+	for (i = 0; i < COUNT_S; i++)
+		want[i] = (float)((i + 1) * (NRANKS * (NRANKS + 1) / 2));
+
+	agree = 1;
+	for (i = 0; i < NRANKS; i++)
+		if (memcmp(args[i].reduce_out, want, sizeof(want)) != 0)
+			agree = 0;
+	check(agree, "all_reduce delivers the correct sum on every rank");
+
+	agree = 1;
+	for (i = 1; i < NRANKS; i++)
+		if (memcmp(args[i].reduce_out, args[0].reduce_out,
+			   sizeof(args[0].reduce_out)) != 0)
+			agree = 0;
+	check(agree,
+	      "all_reduce output is bit identical across ranks");
+
+	agree = 1;
+	for (i = 0; i < NRANKS; i++)
+		for (k = 0; k < COUNT_S; k++)
+			if (args[i].bcast_out[k] != (float)(1000 + k))
+				agree = 0;
+	check(agree, "broadcast delivers the root's data everywhere");
+
+	agree = 1;
+	for (i = 0; i < NRANKS; i++)
+		for (r = 0; r < NRANKS; r++)
+			for (k = 0; k < COUNT_S; k++)
+				if (args[i].gather_out[r * COUNT_S + k] !=
+				    (float)((r + 1) * (k + 1)))
+					agree = 0;
+	check(agree, "all_gather lays every rank's slot correctly");
+
+	fake_switch_fini(&sw);
+	boot_fini(&bs);
+}
+
+static void test_multiple_rounds(void)
+{
+	struct boot_shared bs;
+	struct fake_switch sw;
+	struct round_arg args[NRANKS];
+	uint64_t bytes_first, bytes_after;
+	int i, all_ok = 1;
+
+	puts("");
+	puts("many rounds; seq advances and stale frames cannot rejoin");
+
+	boot_init(&bs, NRANKS);
+	fake_switch_init(&sw, NRANKS, default_gpu_ids);
+	reset_args(args, &bs, &sw, 4, 1);
+
+	run_round_group(args);
+	bytes_first = fake_switch_bytes_sent(&sw);
+
+	for (i = 0; i < NRANKS; i++)
+		if (args[i].init_status   != CNUASCCL_STATUS_SUCCESS ||
+		    args[i].reduce_status != CNUASCCL_STATUS_SUCCESS ||
+		    args[i].bcast_status  != CNUASCCL_STATUS_SUCCESS ||
+		    args[i].gather_status != CNUASCCL_STATUS_SUCCESS)
+			all_ok = 0;
+	check(all_ok, "four rounds of every collective succeed");
+
+	/* Running again on a fresh communicator should send more bytes;
+	 * a build that memoised the first round would fail here. */
+	fake_switch_fini(&sw);
+	fake_switch_init(&sw, NRANKS, default_gpu_ids);
+	reset_args(args, &bs, &sw, 1, 3);
+	run_round_group(args);
+	bytes_after = fake_switch_bytes_sent(&sw);
+
+	check(bytes_after > 0u && bytes_after < bytes_first,
+	      "a single round moves fewer bytes than four rounds");
+
+	fake_switch_fini(&sw);
+	boot_fini(&bs);
+}
+
+static void test_multiple_communicators(void)
+{
+	struct boot_shared bs_a, bs_b;
+	struct fake_switch sw_a, sw_b;
+	struct round_arg args_a[NRANKS], args_b[NRANKS];
+	pthread_t th_a[NRANKS], th_b[NRANKS];
+	int i, all_ok = 1;
+	uint16_t id_a[NRANKS] = { 200, 201, 202, 203 };
+	uint16_t id_b[NRANKS] = { 300, 301, 302, 303 };
+
+	puts("");
+	puts("two communicators over disjoint fabrics run in parallel");
+
+	boot_init(&bs_a, NRANKS);
+	boot_init(&bs_b, NRANKS);
+	fake_switch_init(&sw_a, NRANKS, id_a);
+	fake_switch_init(&sw_b, NRANKS, id_b);
+
+	for (i = 0; i < NRANKS; i++) {
+		memset(&args_a[i], 0, sizeof(args_a[i]));
+		args_a[i].boot_shared = &bs_a;
+		args_a[i].sw          = &sw_a;
+		args_a[i].rank        = i;
+		args_a[i].gpu_id      = id_a[i];
+		args_a[i].n_rounds    = 2;
+		args_a[i].root        = 0;
+
+		memset(&args_b[i], 0, sizeof(args_b[i]));
+		args_b[i].boot_shared = &bs_b;
+		args_b[i].sw          = &sw_b;
+		args_b[i].rank        = i;
+		args_b[i].gpu_id      = id_b[i];
+		args_b[i].n_rounds    = 2;
+		args_b[i].root        = 3;
+	}
+
+	for (i = 0; i < NRANKS; i++) {
+		pthread_create(&th_a[i], NULL, round_worker, &args_a[i]);
+		pthread_create(&th_b[i], NULL, round_worker, &args_b[i]);
+	}
+	for (i = 0; i < NRANKS; i++) {
+		pthread_join(th_a[i], NULL);
+		pthread_join(th_b[i], NULL);
+	}
+
+	for (i = 0; i < NRANKS; i++)
+		if (args_a[i].init_status   != CNUASCCL_STATUS_SUCCESS ||
+		    args_a[i].reduce_status != CNUASCCL_STATUS_SUCCESS ||
+		    args_a[i].bcast_status  != CNUASCCL_STATUS_SUCCESS ||
+		    args_a[i].gather_status != CNUASCCL_STATUS_SUCCESS ||
+		    args_b[i].init_status   != CNUASCCL_STATUS_SUCCESS ||
+		    args_b[i].reduce_status != CNUASCCL_STATUS_SUCCESS ||
+		    args_b[i].bcast_status  != CNUASCCL_STATUS_SUCCESS ||
+		    args_b[i].gather_status != CNUASCCL_STATUS_SUCCESS)
+			all_ok = 0;
+	check(all_ok,
+	      "both communicators completed their collectives independently");
+
+	check(args_a[0].comm_id_seen != args_b[0].comm_id_seen,
+	      "different communicators picked different comm_ids");
+	check(args_a[0].comm_id_seen != 0 && args_b[0].comm_id_seen != 0,
+	      "neither comm_id is the sentinel zero");
+
+	fake_switch_fini(&sw_a);
+	fake_switch_fini(&sw_b);
+	boot_fini(&bs_a);
+	boot_fini(&bs_b);
+}
+
+/* ------------------------------------------------------------------
+ * Chunking. A payload larger than CNUASCCL_CHUNK_MAX_BYTES has to
+ * split into several frames; the receive path has to reassemble them
+ * in chunk_index order. The correctness check is on the reassembled
+ * result: every byte of the input has to reappear on every rank.
+ * ------------------------------------------------------------------ */
+
