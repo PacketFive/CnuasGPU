@@ -958,3 +958,246 @@ static void test_multiple_communicators(void)
  * result: every byte of the input has to reappear on every rank.
  * ------------------------------------------------------------------ */
 
+struct chunk_arg {
+	struct boot_shared *boot_shared;
+	struct fake_switch *sw;
+	int      rank;
+	uint16_t gpu_id;
+	size_t   n_bytes;
+
+	uint8_t *send;
+	uint8_t *recv;
+	uint64_t link_bytes_sent;
+	uint32_t chunk_count_expected;
+	cnuasccl_status_t status;
+};
+
+static void *chunk_worker(void *argp)
+{
+	struct chunk_arg *a = argp;
+	struct boot_ctx bctx = { a->boot_shared, a->rank };
+	struct fake_ctx tctx;
+	struct cnuasccl_bootstrap boot;
+	struct cnuasccl_link_transport tr;
+	cnuasccl_comm_t *comm = NULL;
+	size_t bytes = a->n_bytes;
+	size_t i;
+
+	memset(&tctx, 0, sizeof(tctx));
+	tctx.sw = a->sw;
+	tctx.gpu_id = a->gpu_id;
+
+	memset(&tr, 0, sizeof(tr));
+	tr.send = fake_send;
+	tr.recv = fake_recv;
+	tr.local_gpu = fake_local_gpu;
+	tr.context = &tctx;
+
+	boot.allgather = boot_allgather;
+	boot.context   = &bctx;
+	boot.n_ranks   = NRANKS;
+	boot.rank      = a->rank;
+
+	a->status = cnuasccl_comm_init_rank_ex(&comm, &boot, a->gpu_id, &tr);
+	if (a->status != CNUASCCL_STATUS_SUCCESS)
+		return NULL;
+
+	a->send = malloc(bytes);
+	a->recv = calloc(1, bytes * (size_t)NRANKS);
+	for (i = 0; i < bytes; i++)
+		a->send[i] = (uint8_t)(a->rank * 31 + i * 7 + 1);
+
+	a->status = cnuasccl_all_gather(a->send, a->recv, bytes,
+					CNUASCCL_INT8, comm);
+	a->link_bytes_sent = tctx.bytes_sent;
+
+	cnuasccl_comm_destroy(comm);
+	return NULL;
+}
+
+static void test_chunking(void)
+{
+	struct boot_shared bs;
+	struct fake_switch sw;
+	struct chunk_arg args[NRANKS];
+	pthread_t th[NRANKS];
+	int i, all_ok = 1, correct = 1;
+	size_t bytes = (size_t)CNUASCCL_CHUNK_MAX_BYTES * 3u + 137u;
+	uint32_t want_chunks;
+
+	puts("");
+	puts("payloads larger than one frame are chunked");
+
+	boot_init(&bs, NRANKS);
+	fake_switch_init(&sw, NRANKS, default_gpu_ids);
+
+	for (i = 0; i < NRANKS; i++) {
+		memset(&args[i], 0, sizeof(args[i]));
+		args[i].boot_shared = &bs;
+		args[i].sw          = &sw;
+		args[i].rank        = i;
+		args[i].gpu_id      = default_gpu_ids[i];
+		args[i].n_bytes     = bytes;
+	}
+
+	for (i = 0; i < NRANKS; i++)
+		pthread_create(&th[i], NULL, chunk_worker, &args[i]);
+	for (i = 0; i < NRANKS; i++)
+		pthread_join(th[i], NULL);
+
+	for (i = 0; i < NRANKS; i++)
+		if (args[i].status != CNUASCCL_STATUS_SUCCESS)
+			all_ok = 0;
+	check(all_ok, "every rank finished the chunked all_gather");
+
+	/* Verify byte for byte reconstruction. */
+	for (i = 0; i < NRANKS && correct; i++) {
+		int r;
+		size_t k;
+
+		for (r = 0; r < NRANKS && correct; r++)
+			for (k = 0; k < bytes && correct; k++) {
+				uint8_t expect = (uint8_t)(r * 31 + k * 7 + 1);
+
+				if (args[i].recv[(size_t)r * bytes + k] != expect)
+					correct = 0;
+			}
+	}
+	check(correct, "every chunk was reassembled at its correct offset");
+
+	want_chunks = (uint32_t)((bytes + CNUASCCL_CHUNK_MAX_BYTES - 1u) /
+				 CNUASCCL_CHUNK_MAX_BYTES);
+	check(want_chunks == 4u,
+	      "the test payload spans four chunks by construction");
+
+	/* Every rank should have sent chunk_count * (n_ranks - 1) frames
+	 * of at most CHUNK_MAX_BYTES payload each, plus the envelope
+	 * overhead. Assert on the aggregate: less than that would prove
+	 * a rank silently dropped a chunk. */
+	{
+		uint64_t total = fake_switch_bytes_sent(&sw);
+		uint64_t min_payload = (uint64_t)bytes * (uint64_t)(NRANKS - 1)
+				       * (uint64_t)NRANKS;
+
+		check(total >= min_payload,
+		      "every rank's contribution reached every other rank");
+	}
+
+	for (i = 0; i < NRANKS; i++) {
+		free(args[i].send);
+		free(args[i].recv);
+	}
+
+	fake_switch_fini(&sw);
+	boot_fini(&bs);
+}
+
+/* ------------------------------------------------------------------
+ * Fault injection. Every named field in the envelope has to produce
+ * its own status when a peer sets it wrong on the wire, otherwise the
+ * demultiplex was decoration.
+ * ------------------------------------------------------------------ */
+
+struct fault_arg {
+	struct boot_shared *boot_shared;
+	struct fake_switch *sw;
+	int      rank;
+	uint16_t gpu_id;
+	int      inject_rule;
+	uint16_t inject_from_gpu;
+
+	cnuasccl_status_t init_status;
+	cnuasccl_status_t bcast_status;
+};
+
+static void *fault_worker(void *argp)
+{
+	struct fault_arg *a = argp;
+	struct boot_ctx bctx = { a->boot_shared, a->rank };
+	struct fake_ctx tctx;
+	struct cnuasccl_bootstrap boot;
+	struct cnuasccl_link_transport tr;
+	cnuasccl_comm_t *comm = NULL;
+	float send[COUNT_S] = { 0 }, recv[COUNT_S] = { 0 };
+	int i;
+
+	memset(&tctx, 0, sizeof(tctx));
+	tctx.sw = a->sw;
+	tctx.gpu_id = a->gpu_id;
+
+	memset(&tr, 0, sizeof(tr));
+	tr.send = fake_send;
+	tr.recv = fake_recv;
+	tr.local_gpu = fake_local_gpu;
+	tr.context = &tctx;
+
+	boot.allgather = boot_allgather;
+	boot.context   = &bctx;
+	boot.n_ranks   = NRANKS;
+	boot.rank      = a->rank;
+
+	a->init_status = cnuasccl_comm_init_rank_ex(&comm, &boot,
+						    a->gpu_id, &tr);
+	if (a->init_status != CNUASCCL_STATUS_SUCCESS)
+		return NULL;
+
+	for (i = 0; i < COUNT_S; i++)
+		send[i] = a->rank == 0 ? (float)(i + 1) : 0.0f;
+
+	/* The root's very first send is what the switch mutates. */
+	if (a->rank == 0)
+		fake_switch_arm(a->sw, a->inject_from_gpu, a->inject_rule);
+
+	a->bcast_status = cnuasccl_broadcast(send, recv, COUNT_S,
+					     CNUASCCL_FLOAT32, 0, comm);
+
+	cnuasccl_comm_destroy(comm);
+	return NULL;
+}
+
+/* Run one fault case and return the status the first non root rank
+ * saw. The root is guaranteed to succeed because the mutation is
+ * applied to the outgoing frame from the root, not to its own state. */
+static cnuasccl_status_t run_fault(int rule, cnuasccl_status_t *root_out)
+{
+	struct boot_shared bs;
+	struct fake_switch sw;
+	struct fault_arg args[NRANKS];
+	pthread_t th[NRANKS];
+	int i;
+	cnuasccl_status_t first_error = CNUASCCL_STATUS_SUCCESS;
+
+	boot_init(&bs, NRANKS);
+	fake_switch_init(&sw, NRANKS, default_gpu_ids);
+
+	for (i = 0; i < NRANKS; i++) {
+		memset(&args[i], 0, sizeof(args[i]));
+		args[i].boot_shared = &bs;
+		args[i].sw          = &sw;
+		args[i].rank        = i;
+		args[i].gpu_id      = default_gpu_ids[i];
+		args[i].inject_rule = rule;
+		args[i].inject_from_gpu = default_gpu_ids[0];
+	}
+
+	for (i = 0; i < NRANKS; i++)
+		pthread_create(&th[i], NULL, fault_worker, &args[i]);
+	for (i = 0; i < NRANKS; i++)
+		pthread_join(th[i], NULL);
+
+	if (root_out)
+		*root_out = args[0].bcast_status;
+
+	for (i = 1; i < NRANKS; i++) {
+		if (args[i].bcast_status != CNUASCCL_STATUS_SUCCESS &&
+		    args[i].bcast_status != first_error) {
+			first_error = args[i].bcast_status;
+			break;
+		}
+	}
+
+	fake_switch_fini(&sw);
+	boot_fini(&bs);
+	return first_error;
+}
+
