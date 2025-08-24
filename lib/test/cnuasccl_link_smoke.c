@@ -1201,3 +1201,192 @@ static cnuasccl_status_t run_fault(int rule, cnuasccl_status_t *root_out)
 	return first_error;
 }
 
+static void test_error_paths(void)
+{
+	cnuasccl_status_t st, root_st;
+
+	puts("");
+	puts("every envelope guard fires with its own status");
+
+	st = run_fault(INJECT_BAD_MAGIC, &root_st);
+	check_status(st, CNUASCCL_STATUS_BAD_FRAME,
+		     "bad envelope magic is BAD_FRAME");
+
+	st = run_fault(INJECT_WRONG_COMM, NULL);
+	check_status(st, CNUASCCL_STATUS_WRONG_COMM,
+		     "wrong comm_id is WRONG_COMM");
+
+	st = run_fault(INJECT_WRONG_SEQ, NULL);
+	check_status(st, CNUASCCL_STATUS_WRONG_SEQ,
+		     "wrong seq is WRONG_SEQ");
+
+	st = run_fault(INJECT_WRONG_COLL, NULL);
+	check_status(st, CNUASCCL_STATUS_WRONG_COLL,
+		     "wrong coll_kind is WRONG_COLL");
+
+	st = run_fault(INJECT_WRONG_SRC_RANK, NULL);
+	check_status(st, CNUASCCL_STATUS_WRONG_SRC,
+		     "wrong src_rank is WRONG_SRC");
+
+	st = run_fault(INJECT_WRONG_CHUNK_INDEX, NULL);
+	check_status(st, CNUASCCL_STATUS_WRONG_CHUNK,
+		     "wrong chunk_index is WRONG_CHUNK");
+
+	st = run_fault(INJECT_WRONG_CHUNK_COUNT, NULL);
+	check_status(st, CNUASCCL_STATUS_WRONG_CHUNK,
+		     "wrong chunk_count is WRONG_CHUNK");
+
+	st = run_fault(INJECT_WRONG_TOTAL_BYTES, NULL);
+	check_status(st, CNUASCCL_STATUS_OVERFLOW,
+		     "wrong total_bytes is OVERFLOW");
+
+	st = run_fault(INJECT_TRUNCATE, NULL);
+	check_status(st, CNUASCCL_STATUS_BAD_FRAME,
+		     "a truncated frame is BAD_FRAME");
+}
+
+/* ------------------------------------------------------------------ */
+
+static void test_transport_argument_checks(void)
+{
+	struct boot_shared bs;
+	struct fake_switch sw;
+	struct cnuasccl_bootstrap boot;
+	struct boot_ctx bctx;
+	struct fake_ctx tctx;
+	struct cnuasccl_link_transport tr;
+	cnuasccl_comm_t *comm = NULL;
+
+	puts("");
+	puts("init_rank_ex transport argument checking");
+
+	boot_init(&bs, 1);
+	fake_switch_init(&sw, 1, default_gpu_ids);
+
+	bctx.shared = &bs;
+	bctx.rank   = 0;
+	tctx.sw     = &sw;
+	tctx.gpu_id = default_gpu_ids[0];
+	tctx.bytes_sent = tctx.bytes_recv = 0;
+	tctx.frames_sent = tctx.frames_recv = 0;
+
+	boot.allgather = boot_allgather;
+	boot.context   = &bctx;
+	boot.n_ranks   = 1;
+	boot.rank      = 0;
+
+	/* Transport with a missing entry point. */
+	memset(&tr, 0, sizeof(tr));
+	tr.send      = NULL;
+	tr.recv      = fake_recv;
+	tr.local_gpu = fake_local_gpu;
+	tr.context   = &tctx;
+	check_status(cnuasccl_comm_init_rank_ex(&comm, &boot,
+						default_gpu_ids[0], &tr),
+		     CNUASCCL_STATUS_INVALID_VALUE,
+		     "a transport with no send is refused");
+	check(comm == NULL, "out is cleared on refusal");
+
+	tr.send = fake_send;
+	tr.recv = NULL;
+	check_status(cnuasccl_comm_init_rank_ex(&comm, &boot,
+						default_gpu_ids[0], &tr),
+		     CNUASCCL_STATUS_INVALID_VALUE,
+		     "a transport with no recv is refused");
+
+	tr.recv = fake_recv;
+	tr.local_gpu = NULL;
+	check_status(cnuasccl_comm_init_rank_ex(&comm, &boot,
+						default_gpu_ids[0], &tr),
+		     CNUASCCL_STATUS_INVALID_VALUE,
+		     "a transport with no local_gpu is refused");
+
+	/* Transport reports a different gpu_id than caller declares. */
+	tr.local_gpu = fake_local_gpu;
+	tctx.gpu_id  = 555;
+	check_status(cnuasccl_comm_init_rank_ex(&comm, &boot,
+						default_gpu_ids[0], &tr),
+		     CNUASCCL_STATUS_INVALID_VALUE,
+		     "gpu_id disagreement between caller and transport is refused");
+	tctx.gpu_id = default_gpu_ids[0];
+
+	/* A well formed transport builds a communicator. */
+	check_status(cnuasccl_comm_init_rank_ex(&comm, &boot,
+						default_gpu_ids[0], &tr),
+		     CNUASCCL_STATUS_SUCCESS,
+		     "a well formed transport builds a communicator");
+	check(cnuasccl_comm_id(comm) != 0u,
+	      "the comm_id is non zero");
+	cnuasccl_comm_destroy(comm);
+
+	fake_switch_fini(&sw);
+	boot_fini(&bs);
+}
+
+/* ------------------------------------------------------------------ */
+
+static void test_v0_1_compatibility(void)
+{
+	struct boot_shared bs;
+	struct fake_switch sw;
+	struct cnuasccl_bootstrap boot;
+	struct boot_ctx bctx;
+	cnuasccl_comm_t *comm = NULL;
+	float send[4] = { 1, 2, 3, 4 };
+	float recv[16] = { 0 };
+
+	puts("");
+	puts("the v0.1 signature stays compatible");
+
+	boot_init(&bs, 1);
+	fake_switch_init(&sw, 1, default_gpu_ids);
+	bctx.shared = &bs;
+	bctx.rank   = 0;
+	boot.allgather = boot_allgather;
+	boot.context   = &bctx;
+	boot.n_ranks   = 1;
+	boot.rank      = 0;
+
+	/* The v0.1 init function is still exported and still builds a
+	 * communicator; the resulting communicator has a null transport,
+	 * so single rank collectives still work but multi rank ones
+	 * refuse rather than falling back. */
+	check_status(cnuasccl_comm_init_rank(&comm, &boot,
+					     default_gpu_ids[0]),
+		     CNUASCCL_STATUS_SUCCESS,
+		     "cnuasccl_comm_init_rank still exists and builds a comm");
+	check_status(cnuasccl_all_gather(send, recv, 4, CNUASCCL_FLOAT32, comm),
+		     CNUASCCL_STATUS_SUCCESS,
+		     "one rank all_gather is a memcpy, so no transport is needed");
+	check(memcmp(send, recv, sizeof(send)) == 0,
+	      "the memcpy landed in the right place");
+	cnuasccl_comm_destroy(comm);
+
+	fake_switch_fini(&sw);
+	boot_fini(&bs);
+}
+
+/* ------------------------------------------------------------------ */
+
+int main(void)
+{
+	puts("CnuasCCL payload over CnuasLink smoke test");
+	puts("");
+
+	test_envelope_wire();
+	test_transport_argument_checks();
+	test_v0_1_compatibility();
+	test_payload_moves_over_link();
+	test_multiple_rounds();
+	test_multiple_communicators();
+	test_chunking();
+	test_error_paths();
+
+	puts("");
+	if (failures == 0) {
+		puts("PASSED");
+		return 0;
+	}
+	printf("FAILED, %d check(s)\n", failures);
+	return 1;
+}
