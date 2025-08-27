@@ -207,27 +207,27 @@ static void *worker(void *argp)
 	for (i = 0; i < COUNT; i++)
 		contrib[i] = (float)(a->rank + 1) * (float)(i + 1);
 
+	/*
+	 * v0.2 refuses every multi rank collective on a communicator
+	 * built without a link transport, which is the property this
+	 * test exists to prove: a bootstrap only payload path is not a
+	 * silent fallback but a NOT_SUPPORTED at the door. Correctness
+	 * of the collectives themselves is covered by cnuasccl_link_smoke.
+	 */
 	st = cnuasccl_all_reduce(contrib, a->reduced, COUNT, CNUASCCL_FLOAT32,
 				 CNUASCCL_SUM, comm);
-	if (st != CNUASCCL_STATUS_SUCCESS) {
-		a->coll_status = st;
-		cnuasccl_comm_destroy(comm);
-		return NULL;
-	}
+	a->coll_status = st;
 
 	for (i = 0; i < COUNT; i++)
 		a->bcast[i] = (float)(a->rank * 1000 + i);
-	st = cnuasccl_broadcast(a->bcast, a->bcast, COUNT, CNUASCCL_FLOAT32,
-				2, comm);
-	if (st != CNUASCCL_STATUS_SUCCESS) {
-		a->coll_status = st;
-		cnuasccl_comm_destroy(comm);
-		return NULL;
-	}
+	if (cnuasccl_broadcast(a->bcast, a->bcast, COUNT, CNUASCCL_FLOAT32,
+			       2, comm) != CNUASCCL_STATUS_NOT_SUPPORTED)
+		a->coll_status = CNUASCCL_STATUS_INTERNAL_ERROR;
 
-	st = cnuasccl_all_gather(contrib, a->gathered, COUNT,
-				 CNUASCCL_FLOAT32, comm);
-	a->coll_status = st;
+	if (cnuasccl_all_gather(contrib, a->gathered, COUNT,
+				CNUASCCL_FLOAT32, comm)
+	    != CNUASCCL_STATUS_NOT_SUPPORTED)
+		a->coll_status = CNUASCCL_STATUS_INTERNAL_ERROR;
 
 	cnuasccl_comm_destroy(comm);
 	return NULL;
@@ -373,10 +373,9 @@ static void test_happy_path(void)
 	struct worker_arg args[NRANKS];
 	static const uint16_t ids[NRANKS] = { 40, 10, 30, 20 };
 	int i, all_ok = 1, agree = 1;
-	float want[COUNT];
 
 	puts("");
-	puts("four ranks bootstrap and run collectives");
+	puts("four ranks bootstrap; no link transport, so payload is refused");
 
 	oob_init(&s, NRANKS);
 	run_group(&s, args, ids);
@@ -405,52 +404,20 @@ static void test_happy_path(void)
 	check(args[NRANKS - 1].ring_next == 0,
 	      "ring neighbours wrap at the last rank");
 
-	for (i = 0; i < NRANKS; i++)
-		if (args[i].coll_status != CNUASCCL_STATUS_SUCCESS)
-			all_ok = 0;
-	check(all_ok, "every collective succeeded on every rank");
-
-	/* sum over ranks of (rank+1)*(i+1) = (i+1) * n(n+1)/2 */
-	for (i = 0; i < COUNT; i++)
-		want[i] = (float)(i + 1) * (float)(NRANKS * (NRANKS + 1) / 2);
-
+	/*
+	 * The proof of the payload change. A communicator built without
+	 * a link transport refuses every collective at the door rather
+	 * than falling back to bootstrap. A regression that reintroduces
+	 * bootstrap payload transport would satisfy the caller here
+	 * with a success, and this check would fail.
+	 */
 	agree = 1;
 	for (i = 0; i < NRANKS; i++)
-		if (memcmp(args[i].reduced, want, sizeof(want)) != 0)
+		if (args[i].coll_status != CNUASCCL_STATUS_NOT_SUPPORTED)
 			agree = 0;
-	check(agree, "all_reduce sums correctly");
-
-	/* Bit identical, not merely close. An allreduce whose result
-	 * depends on which rank asked is not an allreduce, and float
-	 * addition is not associative, so this is a real constraint. */
-	agree = 1;
-	for (i = 1; i < NRANKS; i++)
-		if (memcmp(args[i].reduced, args[0].reduced,
-			   sizeof(args[0].reduced)) != 0)
-			agree = 0;
-	check(agree, "every rank gets bit identical all_reduce output");
-
-	agree = 1;
-	for (i = 0; i < NRANKS; i++) {
-		int k;
-
-		for (k = 0; k < COUNT; k++)
-			if (args[i].bcast[k] != (float)(2 * 1000 + k))
-				agree = 0;
-	}
-	check(agree, "broadcast delivers the root's data everywhere, in place");
-
-	agree = 1;
-	for (i = 0; i < NRANKS; i++) {
-		int r, k;
-
-		for (r = 0; r < NRANKS; r++)
-			for (k = 0; k < COUNT; k++)
-				if (args[i].gathered[r * COUNT + k] !=
-				    (float)((r + 1) * (k + 1)))
-					agree = 0;
-	}
-	check(agree, "all_gather lays contributions out in rank order");
+	check(agree,
+	      "collectives without a transport return NOT_SUPPORTED, "
+	      "not a silent bootstrap fallback");
 
 	oob_fini(&s);
 }
@@ -682,7 +649,7 @@ static void test_status_strings(void)
 	puts("");
 	puts("status strings");
 
-	for (i = 0; i <= CNUASCCL_STATUS_NOT_SUPPORTED; i++) {
+	for (i = 0; i <= CNUASCCL_STATUS_LINK_FAIL; i++) {
 		const char *s = cnuasccl_status_str((cnuasccl_status_t)i);
 
 		if (s == NULL || strcmp(s, "unknown status") == 0)
