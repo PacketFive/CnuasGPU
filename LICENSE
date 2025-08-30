@@ -8,6 +8,11 @@ convenience only.
 * driver/ — Linux kernel module.
   SPDX-License-Identifier: GPL-2.0-or-later
 
+* peermem/ — cnuas-peermem: userspace dma-buf export + RDMA registration
+  API. Licensed permissively so RDMA and AI-framework consumers can link
+  it without inheriting a copyleft obligation.
+  SPDX-License-Identifier: Apache-2.0
+
 * lib/libcnuasdev/, lib/libcnuasrt/, lib/test/, tools/cnuassmi/, driver/test/ —
   Userspace components.
   SPDX-License-Identifier: GPL-2.0-or-later OR MIT
@@ -24,3 +29,4 @@ respective project pages:
   - https://www.gnu.org/licenses/gpl-2.0.html
   - https://opensource.org/license/mit
   - https://creativecommons.org/licenses/by/4.0/legalcode
+  - https://www.apache.org/licenses/LICENSE-2.0
