@@ -473,3 +473,329 @@ static int cnuasgpu_host_do_alloc(struct cnuasgpu_host_fctx *fctx, u64 size,
 
 /* ---- File operations ------------------------------------------------ */
 
+static void cnuasgpu_host_work_free(struct cnuasgpu_host_work *item)
+{
+	if (item->mm)
+		mmput(item->mm);
+	kfree(item);
+}
+
+static int cnuasgpu_host_open(struct inode *inode, struct file *filp)
+{
+	struct cnuasgpu_host_device *hd;
+	struct cnuasgpu_host_fctx *fctx;
+
+	hd = container_of(inode->i_cdev, struct cnuasgpu_host_device, cdev);
+
+	fctx = kzalloc(sizeof(*fctx), GFP_KERNEL);
+	if (!fctx)
+		return -ENOMEM;
+
+	fctx->hd = hd;
+	INIT_LIST_HEAD(&fctx->allocs);
+	INIT_LIST_HEAD(&fctx->pending);
+	spin_lock_init(&fctx->qlock);
+	mutex_init(&fctx->wait_lock);
+	init_waitqueue_head(&fctx->cq_wq);
+
+	if (cnuasgpu_host_async) {
+		fctx->ring_size = cnuasgpu_host_queue_depth;
+		fctx->ring = kcalloc(fctx->ring_size, sizeof(*fctx->ring),
+				     GFP_KERNEL);
+		if (!fctx->ring) {
+			kfree(fctx);
+			return -ENOMEM;
+		}
+		INIT_WORK(&fctx->work, cnuasgpu_host_worker);
+	}
+
+	atomic_inc(&hd->open_count);
+	filp->private_data = fctx;
+	return 0;
+}
+
+static int cnuasgpu_host_release(struct inode *inode, struct file *filp)
+{
+	struct cnuasgpu_host_fctx *fctx = filp->private_data;
+	struct cnuasgpu_host_device *hd = fctx->hd;
+	struct cnuasgpu_host_alloc_node *node, *ntmp;
+	struct cnuasgpu_host_work *item, *itmp;
+	unsigned int orphaned = 0;
+
+	if (fctx->ring) {
+		/*
+		 * Stop taking work, then wait for the worker. draining
+		 * makes the running instance finish its FIFO by failing
+		 * the rest with -ECANCELED instead of executing it, so
+		 * cancel_work_sync() returns in bounded time however
+		 * much was queued. Nothing is freed until it has
+		 * returned, so a work item can never outlive its fctx.
+		 */
+		spin_lock(&fctx->qlock);
+		fctx->draining = true;
+		spin_unlock(&fctx->qlock);
+
+		cancel_work_sync(&fctx->work);
+
+		/* The worker cannot run again: whatever is left is ours. */
+		list_for_each_entry_safe(item, itmp, &fctx->pending, node) {
+			list_del(&item->node);
+			cnuasgpu_host_work_free(item);
+		}
+		kfree(fctx->ring);
+	}
+
+	mutex_lock(&hd->alloc_lock);
+	list_for_each_entry_safe(node, ntmp, &fctx->allocs, fnode) {
+		list_del(&node->fnode);
+		node->owner_gone = true;
+		if (node->export_count)
+			orphaned++;
+		cnuasgpu_host_alloc_put_locked(node);
+	}
+	mutex_unlock(&hd->alloc_lock);
+
+	if (orphaned)
+		dev_dbg(hd->dev,
+			"release: %u allocation(s) still exported, deferred\n",
+			orphaned);
+
+	atomic_dec(&hd->open_count);
+	mutex_destroy(&fctx->wait_lock);
+	kfree(fctx);
+	return 0;
+}
+
+static int cnuasgpu_host_get_info(struct cnuasgpu_host_device *hd,
+				  void __user *arg)
+{
+	struct cnuasgpu_info info;
+
+	memset(&info, 0, sizeof(info));
+	/*
+	 * The geometry describes the host, because that is what runs the
+	 * arithmetic in this configuration. There is no emulated SM
+	 * array to report and no firmware, so lanes_per_sm, tensor_size,
+	 * fw_version and revision stay at the values the ABI documents
+	 * for "none" rather than being given plausible numbers.
+	 */
+	info.gpu_id = hd->index;
+	info.sm_count = num_online_cpus();
+	info.lanes_per_sm = 1;
+	info.tensor_size = 0;
+	info.devmem_size = hd->arena_size;
+	mutex_lock(&hd->alloc_lock);
+	info.devmem_used = hd->used_bytes;
+	mutex_unlock(&hd->alloc_lock);
+	info.fw_version = 0;
+	info.revision = 0;
+
+	if (copy_to_user(arg, &info, sizeof(info)))
+		return -EFAULT;
+	return 0;
+}
+
+static int cnuasgpu_host_ioc_alloc(struct cnuasgpu_host_fctx *fctx,
+				   void __user *arg)
+{
+	struct cnuasgpu_alloc req;
+	u64 offset;
+	int rc;
+
+	if (copy_from_user(&req, arg, sizeof(req)))
+		return -EFAULT;
+
+	/* Size validation lives in cnuasgpu_host_do_alloc so that this
+	 * path and the flagged one cannot diverge. */
+	rc = cnuasgpu_host_do_alloc(fctx, req.size, 0, &offset);
+	if (rc)
+		return rc;
+
+	req.dev_offset = offset;
+	if (copy_to_user(arg, &req, sizeof(req)))
+		return -EFAULT;
+	return 0;
+}
+
+static int cnuasgpu_host_ioc_alloc_flags(struct cnuasgpu_host_fctx *fctx,
+					 void __user *arg)
+{
+	struct cnuasgpu_host_alloc req;
+	u64 offset;
+	int rc;
+
+	if (copy_from_user(&req, arg, sizeof(req)))
+		return -EFAULT;
+
+	rc = cnuasgpu_host_alloc_check(&req, PAGE_SIZE, fctx->hd->arena_size);
+	if (rc)
+		return rc;
+
+	rc = cnuasgpu_host_do_alloc(fctx, req.size, req.flags, &offset);
+	if (rc)
+		return rc;
+
+	req.dev_offset = offset;
+	if (copy_to_user(arg, &req, sizeof(req)))
+		return -EFAULT;
+	return 0;
+}
+
+static int cnuasgpu_host_ioc_free(struct cnuasgpu_host_fctx *fctx,
+				  void __user *arg)
+{
+	struct cnuasgpu_host_device *hd = fctx->hd;
+	struct cnuasgpu_host_alloc_node *node, *tmp;
+	u64 offset;
+	int rc = -EINVAL;
+
+	if (copy_from_user(&offset, arg, sizeof(offset)))
+		return -EFAULT;
+
+	mutex_lock(&hd->alloc_lock);
+	list_for_each_entry_safe(node, tmp, &fctx->allocs, fnode) {
+		if (node->offset != offset)
+			continue;
+		if (node->export_count) {
+			/* An explicit free of an exported range is a
+			 * consumer bug, not something to paper over. */
+			rc = -EBUSY;
+			break;
+		}
+		list_del(&node->fnode);
+		node->owner_gone = true;
+		cnuasgpu_host_alloc_put_locked(node);
+		rc = 0;
+		break;
+	}
+	mutex_unlock(&hd->alloc_lock);
+	return rc;
+}
+
+static int cnuasgpu_host_ioc_memcpy(struct cnuasgpu_host_device *hd,
+				    void __user *arg)
+{
+	struct cnuasgpu_memcpy req;
+	u64 end;
+
+	if (copy_from_user(&req, arg, sizeof(req)))
+		return -EFAULT;
+	if (req.reserved)
+		return -EINVAL;
+	if (req.size == 0)
+		return -EINVAL;
+	if (check_add_overflow(req.dev_offset, req.size, &end) ||
+	    end > hd->arena_size)
+		return -EINVAL;
+
+	switch (req.direction) {
+	case CNUASGPU_MEMCPY_H2D:
+	case CNUASGPU_MEMCPY_D2H: {
+		void __user *uptr = (void __user *)(uintptr_t)req.user_ptr;
+
+		if (!uptr)
+			return -EFAULT;
+		return cnuasgpu_host_copy_user(hd, req.dev_offset, uptr,
+					       req.size,
+					       req.direction ==
+					       CNUASGPU_MEMCPY_H2D);
+	}
+	case CNUASGPU_MEMCPY_D2D: {
+		u64 src_end;
+
+		if (check_add_overflow(req.user_ptr, req.size, &src_end) ||
+		    src_end > hd->arena_size)
+			return -EINVAL;
+		/*
+		 * Overlap is refused rather than quietly turned into a
+		 * memmove. cnuasgpu.ko copies through MMIO, where an
+		 * overlapping copy is undefined; accepting it here would
+		 * let code pass on a host node and corrupt data against
+		 * the emulated device.
+		 */
+		if (req.dev_offset < src_end && req.user_ptr < end)
+			return -EINVAL;
+		return cnuasgpu_host_copy_dev(hd, req.dev_offset,
+					      req.user_ptr, req.size);
+	}
+	default:
+		return -EINVAL;
+	}
+}
+
+static int cnuasgpu_host_ioc_legacy_caps(struct cnuasgpu_host_device *hd,
+					 void __user *arg)
+{
+	struct cnuasgpu_caps caps;
+
+	if (copy_from_user(&caps, arg, sizeof(caps)))
+		return -EFAULT;
+	if (caps.abi_version != CNUASGPU_CAPS_ABI_VERSION)
+		return -EINVAL;
+	if (caps.reserved[0] || caps.reserved[1])
+		return -EINVAL;
+
+	memset(&caps, 0, sizeof(caps));
+	caps.abi_version = CNUASGPU_CAPS_ABI_VERSION;
+	/*
+	 * Neither of the two bits this ioctl can report is true of a
+	 * host node. There is no CnuasLink fabric, and although
+	 * CNUASGPU_IOC_EXPORT_DMABUF works, what it exports is host RAM
+	 * rather than a window of a PCI BAR, so it is not peer memory
+	 * in the sense CNUASGPU_CAP_PEER_RDMA_DMABUF describes. The
+	 * dma-buf capability of a host node is reported by
+	 * CNUASGPU_HOST_IOC_CAPS and the `dmabuf` sysfs attribute.
+	 */
+	caps.caps = 0;
+	caps.export_align = PAGE_SIZE;
+	caps.export_max = hd->arena_size;
+
+	if (copy_to_user(arg, &caps, sizeof(caps)))
+		return -EFAULT;
+	return 0;
+}
+
+static int cnuasgpu_host_ioc_caps(struct cnuasgpu_host_device *hd,
+				  void __user *arg)
+{
+	struct cnuasgpu_host_caps caps;
+	int rc;
+
+	if (copy_from_user(&caps, arg, sizeof(caps)))
+		return -EFAULT;
+	rc = cnuasgpu_host_caps_check(&caps);
+	if (rc)
+		return rc;
+
+	memset(&caps, 0, sizeof(caps));
+	caps.abi_version = CNUASGPU_HOST_CAPS_ABI_VERSION;
+	caps.caps = cnuasgpu_host_caps_mask();
+	caps.devmem_size = hd->arena_size;
+	caps.pinned_max = cnuasgpu_host_pinned ? hd->pinned_max_bytes : 0;
+	mutex_lock(&hd->alloc_lock);
+	caps.pinned_used = hd->pinned_bytes;
+	mutex_unlock(&hd->alloc_lock);
+	if (cnuasgpu_host_async) {
+		caps.queue_depth = cnuasgpu_host_queue_depth;
+		caps.batch_max = cnuasgpu_host_batch_max;
+	}
+	caps.alloc_align = PAGE_SIZE;
+
+	if (copy_to_user(arg, &caps, sizeof(caps)))
+		return -EFAULT;
+	return 0;
+}
+
+/* ---- Batched asynchronous queue --------------------------------------
+ *
+ * One work_struct per descriptor drains that descriptor's FIFO. A
+ * work_struct is never run concurrently with itself, so operations
+ * execute strictly in submission order without a queue per file.
+ *
+ * Capacity is reserved at submission time: inflight + ready
+ * completions never exceeds the ring size, so the completion ring
+ * cannot overflow and no completion is ever dropped. An operation that
+ * is accepted always produces exactly one completion, and no
+ * completion is produced before its work has run.
+ */
+
