@@ -799,3 +799,432 @@ static int cnuasgpu_host_ioc_caps(struct cnuasgpu_host_device *hd,
  * completion is produced before its work has run.
  */
 
+static bool cnuasgpu_host_cq_ready(struct cnuasgpu_host_fctx *fctx,
+				   unsigned int min_count)
+{
+	bool ready;
+
+	spin_lock(&fctx->qlock);
+	ready = fctx->ring_count >= min_count;
+	spin_unlock(&fctx->qlock);
+	return ready;
+}
+
+/*
+ * Can @min_count completions still arrive from work already submitted?
+ *
+ * Every accepted operation produces exactly one completion, and
+ * completions are only removed by a reaper holding fctx->wait_lock, so
+ * ring_count + inflight cannot fall while a reap is in progress. That
+ * is what makes the sleep below bounded: if this is true at entry, the
+ * predicate above becomes true without anything new being submitted.
+ */
+static bool cnuasgpu_host_cq_satisfiable(struct cnuasgpu_host_fctx *fctx,
+					 unsigned int min_count)
+{
+	bool ok;
+
+	spin_lock(&fctx->qlock);
+	ok = (u64)fctx->ring_count + fctx->inflight >= min_count;
+	spin_unlock(&fctx->qlock);
+	return ok;
+}
+
+static void cnuasgpu_host_complete(struct cnuasgpu_host_fctx *fctx,
+				   struct cnuasgpu_host_work *item, int result)
+{
+	struct cnuasgpu_host_completion *slot;
+	unsigned int idx;
+
+	spin_lock(&fctx->qlock);
+	idx = (fctx->ring_head + fctx->ring_count) % fctx->ring_size;
+	slot = &fctx->ring[idx];
+	slot->seq = item->seq;
+	slot->user_data = item->user_data;
+	slot->result = result;
+	slot->opcode = item->opcode;
+	slot->reserved = 0;
+	fctx->ring_count++;
+	fctx->inflight--;
+	spin_unlock(&fctx->qlock);
+
+	wake_up_interruptible(&fctx->cq_wq);
+}
+
+static int cnuasgpu_host_exec(struct cnuasgpu_host_work *item)
+{
+	struct cnuasgpu_host_device *hd = item->fctx->hd;
+	int rc;
+
+	switch (item->opcode) {
+	case CNUASGPU_HOST_OP_NOP:
+	case CNUASGPU_HOST_OP_BARRIER:
+		/*
+		 * The executor is strictly serial per descriptor, so by
+		 * the time a barrier is dequeued everything submitted
+		 * before it has already completed. It is an ordering
+		 * point a caller can wait on, not a fence across
+		 * independent queues: there are none to fence.
+		 */
+		return 0;
+	case CNUASGPU_HOST_OP_COPY_H2D:
+	case CNUASGPU_HOST_OP_COPY_D2H: {
+		void __user *uptr = (void __user *)(uintptr_t)item->src;
+		bool to_dev = item->opcode == CNUASGPU_HOST_OP_COPY_H2D;
+
+		/*
+		 * A workqueue worker is a kernel thread and has no user
+		 * mapping of its own, so borrow the submitter's. The
+		 * reference taken with mmget() at submission is what
+		 * keeps that address space intact until the copy is
+		 * done, even if the process has since exited.
+		 */
+		if (!item->mm)
+			return -EINVAL;
+		kthread_use_mm(item->mm);
+		rc = cnuasgpu_host_copy_user(hd, item->dev_offset, uptr,
+					     item->size, to_dev);
+		kthread_unuse_mm(item->mm);
+		return rc;
+	}
+	case CNUASGPU_HOST_OP_COPY_D2D:
+		return cnuasgpu_host_copy_dev(hd, item->dev_offset, item->src,
+					      item->size);
+	case CNUASGPU_HOST_OP_FILL:
+		return cnuasgpu_host_fill(hd, item->dev_offset,
+					  (u8)(item->src & 0xff), item->size);
+	default:
+		return -EINVAL;
+	}
+}
+
+static void cnuasgpu_host_worker(struct work_struct *w)
+{
+	struct cnuasgpu_host_fctx *fctx =
+		container_of(w, struct cnuasgpu_host_fctx, work);
+
+	for (;;) {
+		struct cnuasgpu_host_work *item;
+		bool draining;
+		int rc;
+
+		spin_lock(&fctx->qlock);
+		item = list_first_entry_or_null(&fctx->pending,
+						struct cnuasgpu_host_work,
+						node);
+		if (item)
+			list_del(&item->node);
+		draining = fctx->draining;
+		spin_unlock(&fctx->qlock);
+
+		if (!item)
+			break;
+
+		/*
+		 * Once the descriptor is closing, the rest of the FIFO
+		 * is failed rather than executed, so that
+		 * cancel_work_sync() in release returns in bounded time
+		 * however much was queued. -ECANCELED is a real result,
+		 * not a silent drop: the accounting still runs.
+		 */
+		rc = draining ? -ECANCELED : cnuasgpu_host_exec(item);
+		cnuasgpu_host_complete(fctx, item, rc);
+		cnuasgpu_host_work_free(item);
+	}
+}
+
+static int cnuasgpu_host_ioc_submit(struct cnuasgpu_host_fctx *fctx,
+				    void __user *arg)
+{
+	struct cnuasgpu_host_device *hd = fctx->hd;
+	struct cnuasgpu_host_submit req;
+	struct cnuasgpu_host_op *ops;
+	struct cnuasgpu_host_work *item, *tmp;
+	struct list_head batch;
+	LIST_HEAD(taken);
+	unsigned int built = 0;
+	unsigned int accepted;
+	unsigned int room;
+	unsigned int i;
+	u64 first_seq = 0;
+	int rc;
+
+	if (!cnuasgpu_host_async || !fctx->ring)
+		return -EOPNOTSUPP;
+	if (copy_from_user(&req, arg, sizeof(req)))
+		return -EFAULT;
+
+	rc = cnuasgpu_host_submit_check(&req, cnuasgpu_host_batch_max);
+	if (rc)
+		return rc;
+	/* An ioctl always runs in the submitting task, so this is a
+	 * sanity check rather than a reachable path. */
+	if (!current->mm)
+		return -EINVAL;
+
+	INIT_LIST_HEAD(&batch);
+
+	ops = kvmalloc_array(req.count, sizeof(*ops), GFP_KERNEL);
+	if (!ops)
+		return -ENOMEM;
+	if (copy_from_user(ops, (void __user *)(uintptr_t)req.ops,
+			   (size_t)req.count * sizeof(*ops))) {
+		kvfree(ops);
+		return -EFAULT;
+	}
+
+	/*
+	 * Build in order and stop at the first entry that cannot be
+	 * taken. Partial acceptance is reported, never hidden: the
+	 * caller compares accepted against count and resubmits the
+	 * tail. Nothing is queued behind a rejected operation, so the
+	 * order the caller wrote is the order that runs.
+	 */
+	for (i = 0; i < req.count; i++) {
+		const struct cnuasgpu_host_op *op = &ops[i];
+
+		rc = cnuasgpu_host_op_check(op, hd->arena_size);
+		if (rc)
+			break;
+
+		if (op->opcode == CNUASGPU_HOST_OP_COPY_H2D ||
+		    op->opcode == CNUASGPU_HOST_OP_COPY_D2H) {
+			if (!access_ok((void __user *)(uintptr_t)op->src,
+				       op->size)) {
+				rc = -EFAULT;
+				break;
+			}
+		}
+
+		item = kzalloc(sizeof(*item), GFP_KERNEL);
+		if (!item) {
+			rc = -ENOMEM;
+			break;
+		}
+		item->fctx = fctx;
+		item->opcode = op->opcode;
+		item->dev_offset = op->dev_offset;
+		item->src = op->src;
+		item->size = op->size;
+		item->user_data = op->user_data;
+		if (op->opcode == CNUASGPU_HOST_OP_COPY_H2D ||
+		    op->opcode == CNUASGPU_HOST_OP_COPY_D2H) {
+			mmget(current->mm);
+			item->mm = current->mm;
+		}
+		list_add_tail(&item->node, &batch);
+		built++;
+	}
+	kvfree(ops);
+
+	if (!built)
+		return rc ? rc : -EINVAL;
+
+	/*
+	 * Sequence numbers are handed out and the work is queued in one
+	 * critical section. Splitting them would let a second submitter on
+	 * the same descriptor reserve later numbers and queue them first,
+	 * which would break the ordering the ABI states as a guarantee and
+	 * would let a barrier complete ahead of work submitted before it.
+	 */
+	spin_lock(&fctx->qlock);
+	if (fctx->draining) {
+		accepted = 0;
+		rc = -ESHUTDOWN;
+	} else {
+		room = fctx->ring_size - (fctx->inflight + fctx->ring_count);
+		accepted = min(built, room);
+	}
+	if (accepted) {
+		struct list_head *cut = &batch;
+
+		first_seq = fctx->next_seq;
+		i = 0;
+		list_for_each_entry(item, &batch, node) {
+			item->seq = fctx->next_seq++;
+			cut = &item->node;
+			if (++i == accepted)
+				break;
+		}
+		list_cut_position(&taken, &batch, cut);
+		list_splice_tail_init(&taken, &fctx->pending);
+		fctx->inflight += accepted;
+	}
+	spin_unlock(&fctx->qlock);
+
+	/*
+	 * Whatever is left never had a sequence number and never becomes a
+	 * completion. Freeing it drops an mm reference, which can sleep,
+	 * so it happens outside the lock.
+	 */
+	list_for_each_entry_safe(item, tmp, &batch, node) {
+		list_del(&item->node);
+		cnuasgpu_host_work_free(item);
+	}
+
+	if (!accepted)
+		return rc ? rc : -EAGAIN;
+
+	queue_work(cnuasgpu_host_wq, &fctx->work);
+
+	req.accepted = accepted;
+	req.first_seq = first_seq;
+	if (copy_to_user(arg, &req, sizeof(req)))
+		return -EFAULT;
+	return 0;
+}
+
+static int cnuasgpu_host_ioc_wait(struct cnuasgpu_host_fctx *fctx,
+				  void __user *arg)
+{
+	struct cnuasgpu_host_wait req;
+	struct cnuasgpu_host_completion *buf;
+	unsigned int want;
+	unsigned int n = 0;
+	unsigned int idx;
+	u64 inflight;
+	long wrc;
+	int rc;
+
+	if (!cnuasgpu_host_async || !fctx->ring)
+		return -EOPNOTSUPP;
+	if (copy_from_user(&req, arg, sizeof(req)))
+		return -EFAULT;
+
+	rc = cnuasgpu_host_wait_check(&req);
+	if (rc)
+		return rc;
+	/* Runtime bound, so not something the shared validator can
+	 * check: a wait for more completions than the ring can hold
+	 * could never be satisfied. */
+	if (req.min_count > fctx->ring_size)
+		return -EINVAL;
+
+	want = min_t(u32, req.count, fctx->ring_size);
+	buf = kvmalloc_array(want, sizeof(*buf), GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	/* Reaping is serialised per descriptor so that a peek, a copy
+	 * out and the consume that follows cannot interleave with
+	 * another reaper and hand the same completion out twice. */
+	mutex_lock(&fctx->wait_lock);
+
+	if (req.min_count && !cnuasgpu_host_cq_ready(fctx, req.min_count)) {
+		/*
+		 * This call waits for work already submitted on this
+		 * descriptor and never for work that has not been
+		 * submitted yet, so a request that nothing in flight can
+		 * satisfy is answered now rather than slept on. A caller
+		 * submitting from another thread submits before it waits.
+		 *
+		 *   timeout_ms == 0   -EAGAIN, the ordinary non-blocking
+		 *                     answer
+		 *   timeout_ms  > 0   -ETIMEDOUT, whether the deadline was
+		 *                     slept through or was unreachable
+		 *                     from the start
+		 *   timeout_ms  < 0   -EAGAIN when unsatisfiable, because
+		 *                     there is no deadline to miss and
+		 *                     sleeping for good is not an answer
+		 *
+		 * Nothing is consumed on any of these, so no completion
+		 * is lost by asking too early.
+		 */
+		if (req.timeout_ms == 0) {
+			rc = -EAGAIN;
+			goto out;
+		}
+		if (!cnuasgpu_host_cq_satisfiable(fctx, req.min_count)) {
+			rc = req.timeout_ms > 0 ? -ETIMEDOUT : -EAGAIN;
+			goto out;
+		}
+		if (req.timeout_ms < 0) {
+			wrc = wait_event_interruptible(fctx->cq_wq,
+				cnuasgpu_host_cq_ready(fctx, req.min_count));
+			if (wrc) {
+				rc = (int)wrc;
+				goto out;
+			}
+		} else {
+			wrc = wait_event_interruptible_timeout(fctx->cq_wq,
+				cnuasgpu_host_cq_ready(fctx, req.min_count),
+				msecs_to_jiffies(req.timeout_ms));
+			if (wrc < 0) {
+				rc = (int)wrc;
+				goto out;
+			}
+			if (wrc == 0) {
+				rc = -ETIMEDOUT;
+				goto out;
+			}
+		}
+	}
+
+	spin_lock(&fctx->qlock);
+	n = min(want, fctx->ring_count);
+	for (idx = 0; idx < n; idx++)
+		buf[idx] = fctx->ring[(fctx->ring_head + idx) % fctx->ring_size];
+	spin_unlock(&fctx->qlock);
+
+	if (n && copy_to_user((void __user *)(uintptr_t)req.entries, buf,
+			      (size_t)n * sizeof(*buf))) {
+		/* Nothing has been consumed yet, so a failed copy loses
+		 * no completion: the caller can retry. */
+		rc = -EFAULT;
+		goto out;
+	}
+
+	spin_lock(&fctx->qlock);
+	fctx->ring_head = (fctx->ring_head + n) % fctx->ring_size;
+	fctx->ring_count -= n;
+	inflight = fctx->inflight;
+	spin_unlock(&fctx->qlock);
+
+	req.count = n;
+	req.inflight = inflight;
+	rc = copy_to_user(arg, &req, sizeof(req)) ? -EFAULT : 0;
+
+out:
+	mutex_unlock(&fctx->wait_lock);
+	kvfree(buf);
+	return rc;
+}
+
+static __poll_t cnuasgpu_host_poll(struct file *filp, poll_table *wait)
+{
+	struct cnuasgpu_host_fctx *fctx = filp->private_data;
+	__poll_t mask = 0;
+
+	/* With the async feature off nothing can ever become readable,
+	 * so say so rather than leaving a poller asleep for good. */
+	if (!fctx->ring)
+		return EPOLLERR;
+
+	poll_wait(filp, &fctx->cq_wq, wait);
+
+	spin_lock(&fctx->qlock);
+	if (fctx->ring_count)
+		mask |= EPOLLIN | EPOLLRDNORM;
+	spin_unlock(&fctx->qlock);
+	return mask;
+}
+
+/* ---- Zero-copy mapping of the arena ---------------------------------
+ *
+ * The pages handed to userspace here are the same pages
+ * CNUASGPU_IOC_MEMCPY and the async engine write, so a store through
+ * the mapping is visible to a subsequent D2H copy with nothing copied
+ * in between. That is what the zerocopy capability means, and it is
+ * the whole of what it means: it is zero-copy into one process, not
+ * sharing between two. Cross-process sharing is dma-buf, below.
+ *
+ * The mapping is served by a fault handler rather than established up
+ * front so that mapping the whole arena, which is what libcnuasrt
+ * does, does not commit every page of it.
+ *
+ * Neither the device nor the arena can go away underneath a mapping: a
+ * live VMA holds a reference on the struct file, which holds a
+ * reference on this module, and the devices are created at module init
+ * and destroyed at module exit.
+ */
+
