@@ -1228,3 +1228,449 @@ static __poll_t cnuasgpu_host_poll(struct file *filp, poll_table *wait)
  * and destroyed at module exit.
  */
 
+static vm_fault_t cnuasgpu_host_vm_fault(struct vm_fault *vmf)
+{
+	struct cnuasgpu_host_device *hd = vmf->vma->vm_private_data;
+	struct page *page;
+
+	if (vmf->pgoff >= hd->arena_npages)
+		return VM_FAULT_SIGBUS;
+
+	page = cnuasgpu_host_page(hd, vmf->pgoff);
+	if (!page)
+		return VM_FAULT_OOM;
+
+	get_page(page);
+	vmf->page = page;
+	return 0;
+}
+
+static const struct vm_operations_struct cnuasgpu_host_vm_ops = {
+	.fault = cnuasgpu_host_vm_fault,
+};
+
+static int cnuasgpu_host_mmap(struct file *filp, struct vm_area_struct *vma)
+{
+	struct cnuasgpu_host_fctx *fctx = filp->private_data;
+	struct cnuasgpu_host_device *hd = fctx->hd;
+	unsigned long size = vma->vm_end - vma->vm_start;
+	u64 offset;
+	u64 end;
+
+	if (!cnuasgpu_host_zerocopy)
+		return -EOPNOTSUPP;
+	if (size == 0)
+		return -EINVAL;
+	/* Check the page offset before shifting it, so a pgoff that
+	 * would overflow the byte offset is rejected rather than
+	 * wrapping into a plausible in-range value. */
+	if (vma->vm_pgoff > hd->arena_npages)
+		return -EINVAL;
+
+	offset = (u64)vma->vm_pgoff << PAGE_SHIFT;
+	if (check_add_overflow(offset, (u64)size, &end) || end > hd->arena_size)
+		return -EINVAL;
+
+	vma->vm_ops = &cnuasgpu_host_vm_ops;
+	vma->vm_private_data = hd;
+	vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
+	return 0;
+}
+
+/* ---- dma-buf export of a pinned allocation ---------------------------
+ *
+ * This is the cross-process, cross-subsystem sharing mechanism. What is
+ * exported is host RAM: ordinary kernel pages, not a window of a PCI
+ * BAR, so unlike the exporter in cnuasgpu.c an importer needs no
+ * peer2peer capability, the scatter list is a real page list, and the
+ * vmap is a normal kernel pointer rather than an iomem one.
+ *
+ * Ownership and lifetime:
+ *
+ *   The descriptor returned by CNUASGPU_IOC_EXPORT_DMABUF is
+ *   independent of the /dev/cnuasgpu_hostN descriptor it came from.
+ *   Closing the node descriptor orphans the allocation rather than
+ *   reclaiming it; the export, and the pages behind it, stay valid
+ *   until the last dma-buf reference goes away. An explicit
+ *   CNUASGPU_IOC_FREE while an export is live is refused with -EBUSY,
+ *   because that is a consumer bug rather than an ordinary teardown.
+ *
+ *   The export also holds a reference on this module, so the module
+ *   cannot be unloaded out from under an importer.
+ *
+ * Only a pinned allocation can be exported: an exporter must publish a
+ * page list that stays valid for as long as the importer holds it, and
+ * only a pinned allocation promises that its pages exist at all.
+ */
+
+struct cnuasgpu_host_export {
+	struct cnuasgpu_host_device *hd;
+	struct cnuasgpu_host_alloc_node *node;
+	struct page **pages;
+	unsigned long npages;
+	u64 offset;
+	u64 size;
+	u32 flags;
+
+	struct mutex lock;	/* guards the counts and vaddr below */
+	unsigned int vmap_count;
+	unsigned int cpu_access_count;
+	void *vaddr;
+};
+
+static struct sg_table *
+cnuasgpu_host_dmabuf_map(struct dma_buf_attachment *attach,
+			 enum dma_data_direction dir)
+{
+	struct cnuasgpu_host_export *exp = attach->dmabuf->priv;
+	struct sg_table *sgt;
+	int rc;
+
+	/* A read-only export must not hand out a mapping the importer
+	 * can write through. */
+	if ((exp->flags & CNUASGPU_EXPORT_F_RDONLY) &&
+	    (dir == DMA_TO_DEVICE || dir == DMA_BIDIRECTIONAL))
+		return ERR_PTR(-EPERM);
+
+	sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
+	if (!sgt)
+		return ERR_PTR(-ENOMEM);
+
+	rc = sg_alloc_table_from_pages_segment(sgt, exp->pages, exp->npages, 0,
+					       (unsigned long)exp->size,
+					       UINT_MAX, GFP_KERNEL);
+	if (rc)
+		goto err_free_sgt;
+
+	rc = dma_map_sgtable(attach->dev, sgt, dir, 0);
+	if (rc)
+		goto err_free_table;
+
+	return sgt;
+
+err_free_table:
+	sg_free_table(sgt);
+err_free_sgt:
+	kfree(sgt);
+	return ERR_PTR(rc);
+}
+
+static void cnuasgpu_host_dmabuf_unmap(struct dma_buf_attachment *attach,
+				       struct sg_table *sgt,
+				       enum dma_data_direction dir)
+{
+	if (!sgt)
+		return;
+	dma_unmap_sgtable(attach->dev, sgt, dir, 0);
+	sg_free_table(sgt);
+	kfree(sgt);
+}
+
+static vm_fault_t cnuasgpu_host_dmabuf_vm_fault(struct vm_fault *vmf)
+{
+	struct cnuasgpu_host_export *exp = vmf->vma->vm_private_data;
+	struct page *page;
+
+	if (vmf->pgoff >= exp->npages)
+		return VM_FAULT_SIGBUS;
+
+	page = exp->pages[vmf->pgoff];
+	if (!page)
+		return VM_FAULT_SIGBUS;
+
+	get_page(page);
+	vmf->page = page;
+	return 0;
+}
+
+static const struct vm_operations_struct cnuasgpu_host_dmabuf_vm_ops = {
+	.fault = cnuasgpu_host_dmabuf_vm_fault,
+};
+
+static int cnuasgpu_host_dmabuf_mmap(struct dma_buf *dmabuf,
+				     struct vm_area_struct *vma)
+{
+	struct cnuasgpu_host_export *exp = dmabuf->priv;
+	unsigned long size = vma->vm_end - vma->vm_start;
+	u64 window_off;
+	u64 end;
+
+	if (size == 0 || (size & ~PAGE_MASK))
+		return -EINVAL;
+	if (vma->vm_pgoff > exp->npages)
+		return -EINVAL;
+
+	window_off = (u64)vma->vm_pgoff << PAGE_SHIFT;
+	if (check_add_overflow(window_off, (u64)size, &end) || end > exp->size)
+		return -EINVAL;
+
+	if (exp->flags & CNUASGPU_EXPORT_F_RDONLY) {
+		if (vma->vm_flags & VM_WRITE)
+			return -EPERM;
+		/* Clear VM_MAYWRITE too, so a later mprotect cannot
+		 * re-acquire what was refused here. */
+		vm_flags_clear(vma, VM_MAYWRITE);
+	}
+
+	vma->vm_ops = &cnuasgpu_host_dmabuf_vm_ops;
+	vma->vm_private_data = exp;
+	vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
+	return 0;
+}
+
+static int cnuasgpu_host_dmabuf_vmap(struct dma_buf *dmabuf,
+				     struct iosys_map *map)
+{
+	struct cnuasgpu_host_export *exp = dmabuf->priv;
+	int rc = 0;
+
+	mutex_lock(&exp->lock);
+	if (!exp->vaddr) {
+		exp->vaddr = vmap(exp->pages, exp->npages, VM_MAP, PAGE_KERNEL);
+		if (!exp->vaddr) {
+			rc = -ENOMEM;
+			goto out;
+		}
+	}
+	exp->vmap_count++;
+	/* Host pages, so a plain kernel pointer: importers may memcpy
+	 * rather than being forced through memcpy_toio as they are with
+	 * the BAR exporter in cnuasgpu.c. */
+	iosys_map_set_vaddr(map, exp->vaddr);
+out:
+	mutex_unlock(&exp->lock);
+	return rc;
+}
+
+static void cnuasgpu_host_dmabuf_vunmap(struct dma_buf *dmabuf,
+					struct iosys_map *map)
+{
+	struct cnuasgpu_host_export *exp = dmabuf->priv;
+
+	mutex_lock(&exp->lock);
+	if (!WARN_ON(exp->vmap_count == 0) && --exp->vmap_count == 0) {
+		vunmap(exp->vaddr);
+		exp->vaddr = NULL;
+	}
+	mutex_unlock(&exp->lock);
+
+	iosys_map_clear(map);
+}
+
+static int cnuasgpu_host_dmabuf_begin_cpu_access(struct dma_buf *dmabuf,
+						 enum dma_data_direction dir)
+{
+	struct cnuasgpu_host_export *exp = dmabuf->priv;
+
+	/*
+	 * dma-buf has no read-only vmap, so refusing a writing direction
+	 * here is how a CPU-access importer learns the window is
+	 * read-only. An importer that ignores this is not constrained by
+	 * the flag.
+	 */
+	if ((exp->flags & CNUASGPU_EXPORT_F_RDONLY) &&
+	    (dir == DMA_TO_DEVICE || dir == DMA_BIDIRECTIONAL))
+		return -EPERM;
+
+	/* Cache-coherent kernel pages: there is nothing to flush. The
+	 * count exists so that a missing end_cpu_access shows up as a
+	 * warning at release rather than as silence. */
+	mutex_lock(&exp->lock);
+	exp->cpu_access_count++;
+	mutex_unlock(&exp->lock);
+	return 0;
+}
+
+static int cnuasgpu_host_dmabuf_end_cpu_access(struct dma_buf *dmabuf,
+					       enum dma_data_direction dir)
+{
+	struct cnuasgpu_host_export *exp = dmabuf->priv;
+	int rc = 0;
+
+	/*
+	 * DMA_BUF_IOCTL_SYNC passes END straight through with no pairing
+	 * check of its own, so an unmatched END is something any holder of
+	 * the descriptor can ask for. That makes it a caller error to
+	 * report, not a kernel invariant to WARN about: warning here would
+	 * let userspace taint the kernel, and panic it outright where
+	 * panic_on_warn is set.
+	 */
+	mutex_lock(&exp->lock);
+	if (exp->cpu_access_count == 0)
+		rc = -EINVAL;
+	else
+		exp->cpu_access_count--;
+	mutex_unlock(&exp->lock);
+	return rc;
+}
+
+static void cnuasgpu_host_dmabuf_release(struct dma_buf *dmabuf)
+{
+	struct cnuasgpu_host_export *exp = dmabuf->priv;
+	struct cnuasgpu_host_device *hd = exp->hd;
+
+	/* vmap has no userspace entry point, so an unbalanced count there
+	 * is an importer bug worth a warning. cpu_access_count is reachable
+	 * from DMA_BUF_IOCTL_SYNC and is only reported. */
+	WARN_ON(exp->vmap_count);
+	if (exp->cpu_access_count)
+		pr_debug("cnuasgpu_host: export released with %u unmatched begin_cpu_access\n",
+			 exp->cpu_access_count);
+	if (exp->vaddr)
+		vunmap(exp->vaddr);
+
+	mutex_lock(&hd->alloc_lock);
+	exp->node->export_count--;
+	/* Drops the export's reference. If the owning descriptor has
+	 * already closed, this is the last one and the allocation is
+	 * reclaimed here: the importer outlived the process that made
+	 * it. */
+	cnuasgpu_host_alloc_put_locked(exp->node);
+	mutex_unlock(&hd->alloc_lock);
+
+	atomic_dec(&hd->export_count);
+	kvfree(exp->pages);
+	mutex_destroy(&exp->lock);
+	kfree(exp);
+}
+
+static const struct dma_buf_ops cnuasgpu_host_dmabuf_ops = {
+	.map_dma_buf      = cnuasgpu_host_dmabuf_map,
+	.unmap_dma_buf    = cnuasgpu_host_dmabuf_unmap,
+	.release          = cnuasgpu_host_dmabuf_release,
+	.mmap             = cnuasgpu_host_dmabuf_mmap,
+	.vmap             = cnuasgpu_host_dmabuf_vmap,
+	.vunmap           = cnuasgpu_host_dmabuf_vunmap,
+	.begin_cpu_access = cnuasgpu_host_dmabuf_begin_cpu_access,
+	.end_cpu_access   = cnuasgpu_host_dmabuf_end_cpu_access,
+};
+
+static int cnuasgpu_host_ioc_export(struct cnuasgpu_host_fctx *fctx,
+				    void __user *arg)
+{
+	DEFINE_DMA_BUF_EXPORT_INFO(exp_info);
+	struct cnuasgpu_host_device *hd = fctx->hd;
+	struct cnuasgpu_export_dmabuf req;
+	struct cnuasgpu_host_alloc_node *node;
+	struct cnuasgpu_host_export *exp;
+	struct dma_buf *dmabuf;
+	unsigned long i;
+	unsigned long base;
+	int fd;
+	int rc;
+
+	if (!(cnuasgpu_host_caps_mask() & CNUASGPU_HOST_CAP_DMABUF))
+		return -EOPNOTSUPP;
+	if (copy_from_user(&req, arg, sizeof(req)))
+		return -EFAULT;
+
+	rc = cnuasgpu_export_check(&req, PAGE_SIZE, hd->arena_size);
+	if (rc)
+		return rc;
+
+	exp = kzalloc(sizeof(*exp), GFP_KERNEL);
+	if (!exp)
+		return -ENOMEM;
+	mutex_init(&exp->lock);
+
+	exp->npages = req.size >> PAGE_SHIFT;
+	exp->pages = kvmalloc_array(exp->npages, sizeof(*exp->pages),
+				    GFP_KERNEL);
+	if (!exp->pages) {
+		rc = -ENOMEM;
+		goto err_free_exp;
+	}
+
+	mutex_lock(&hd->alloc_lock);
+	node = cnuasgpu_host_find_owned(fctx, req.dev_offset, req.size);
+	if (!node) {
+		mutex_unlock(&hd->alloc_lock);
+		rc = -ENOENT;
+		goto err_free_pages;
+	}
+	if (!node->pinned) {
+		/* Not a refusal of the range but of its class: an
+		 * exporter has to publish a page list that stays valid,
+		 * and only a pinned allocation has one. */
+		mutex_unlock(&hd->alloc_lock);
+		rc = -EOPNOTSUPP;
+		goto err_free_pages;
+	}
+	if (!node->ready) {
+		/* The allocation that owns this range is still populating
+		 * its pages on another thread. Transient, so it is
+		 * -EAGAIN rather than a refusal of the request. */
+		mutex_unlock(&hd->alloc_lock);
+		rc = -EAGAIN;
+		goto err_free_pages;
+	}
+	kref_get(&node->ref);
+	node->export_count++;
+	mutex_unlock(&hd->alloc_lock);
+
+	/* Every page is present because the allocation is pinned, so
+	 * this cannot fault them in and cannot fail. */
+	base = req.dev_offset >> PAGE_SHIFT;
+	for (i = 0; i < exp->npages; i++) {
+		exp->pages[i] = smp_load_acquire(&hd->pages[base + i]);
+		if (WARN_ON(!exp->pages[i])) {
+			rc = -EIO;
+			goto err_drop_refs;
+		}
+	}
+
+	exp->hd = hd;
+	exp->node = node;
+	exp->offset = req.dev_offset;
+	exp->size = req.size;
+	exp->flags = req.flags;
+	atomic_inc(&hd->export_count);
+
+	exp_info.ops = &cnuasgpu_host_dmabuf_ops;
+	exp_info.size = req.size;
+	exp_info.flags = O_RDWR;
+	exp_info.priv = exp;
+
+	dmabuf = dma_buf_export(&exp_info);
+	if (IS_ERR(dmabuf)) {
+		rc = PTR_ERR(dmabuf);
+		atomic_dec(&hd->export_count);
+		goto err_drop_refs;
+	}
+
+	fd = get_unused_fd_flags((req.flags & CNUASGPU_EXPORT_F_CLOEXEC) ?
+				 O_CLOEXEC : 0);
+	if (fd < 0) {
+		/* Runs cnuasgpu_host_dmabuf_release, which owns the
+		 * teardown of everything set up above. */
+		dma_buf_put(dmabuf);
+		return fd;
+	}
+
+	req.fd = fd;
+	if (copy_to_user(arg, &req, sizeof(req))) {
+		put_unused_fd(fd);
+		dma_buf_put(dmabuf);
+		return -EFAULT;
+	}
+
+	/* Past this point the descriptor is the consumer's and nothing
+	 * here may unwind it. */
+	fd_install(fd, dmabuf->file);
+	return 0;
+
+err_drop_refs:
+	mutex_lock(&hd->alloc_lock);
+	node->export_count--;
+	cnuasgpu_host_alloc_put_locked(node);
+	mutex_unlock(&hd->alloc_lock);
+err_free_pages:
+	kvfree(exp->pages);
+err_free_exp:
+	mutex_destroy(&exp->lock);
+	kfree(exp);
+	return rc;
+}
+
+/* ---- ioctl dispatch -------------------------------------------------- */
+
