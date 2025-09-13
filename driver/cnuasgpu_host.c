@@ -1674,3 +1674,272 @@ err_free_exp:
 
 /* ---- ioctl dispatch -------------------------------------------------- */
 
+static long cnuasgpu_host_ioctl(struct file *filp, unsigned int cmd,
+				unsigned long arg)
+{
+	struct cnuasgpu_host_fctx *fctx = filp->private_data;
+	struct cnuasgpu_host_device *hd = fctx->hd;
+	void __user *p = (void __user *)arg;
+
+	switch (cmd) {
+	case CNUASGPU_IOC_INFO:
+		return cnuasgpu_host_get_info(hd, p);
+	case CNUASGPU_IOC_ALLOC:
+		return cnuasgpu_host_ioc_alloc(fctx, p);
+	case CNUASGPU_IOC_FREE:
+		return cnuasgpu_host_ioc_free(fctx, p);
+	case CNUASGPU_IOC_MEMCPY:
+		return cnuasgpu_host_ioc_memcpy(hd, p);
+	case CNUASGPU_IOC_EXPORT_DMABUF:
+		return cnuasgpu_host_ioc_export(fctx, p);
+	case CNUASGPU_IOC_CAPS:
+		return cnuasgpu_host_ioc_legacy_caps(hd, p);
+	case CNUASGPU_HOST_IOC_CAPS:
+		return cnuasgpu_host_ioc_caps(hd, p);
+	case CNUASGPU_HOST_IOC_ALLOC:
+		return cnuasgpu_host_ioc_alloc_flags(fctx, p);
+	case CNUASGPU_HOST_IOC_SUBMIT:
+		return cnuasgpu_host_ioc_submit(fctx, p);
+	case CNUASGPU_HOST_IOC_WAIT:
+		return cnuasgpu_host_ioc_wait(fctx, p);
+	/*
+	 * The CnuasLink calls are recognised and refused rather than
+	 * left to fall through to -ENOTTY. There is no fabric behind a
+	 * host node, and a caller that gets "unknown ioctl" cannot tell
+	 * that apart from an old driver.
+	 */
+	case CNUASGPU_IOC_LINK_STATUS:
+	case CNUASGPU_IOC_LINK_SEND:
+	case CNUASGPU_IOC_LINK_RECV:
+		return -EOPNOTSUPP;
+	default:
+		return -ENOTTY;
+	}
+}
+
+static const struct file_operations cnuasgpu_host_fops = {
+	.owner          = THIS_MODULE,
+	.open           = cnuasgpu_host_open,
+	.release        = cnuasgpu_host_release,
+	.unlocked_ioctl = cnuasgpu_host_ioctl,
+	.compat_ioctl   = compat_ptr_ioctl,
+	.mmap           = cnuasgpu_host_mmap,
+	.poll           = cnuasgpu_host_poll,
+};
+
+/* ---- sysfs ----------------------------------------------------------
+ *
+ * The same information the capability ioctl reports, readable without
+ * opening the node, so that a deployment can check what a host node
+ * offers before a process commits to it.
+ */
+
+static ssize_t backend_show(struct device *dev, struct device_attribute *attr,
+			    char *buf)
+{
+	return sysfs_emit(buf, "host_cdev\n");
+}
+static DEVICE_ATTR_RO(backend);
+
+static ssize_t devmem_size_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct cnuasgpu_host_device *hd = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%llu\n", hd->arena_size);
+}
+static DEVICE_ATTR_RO(devmem_size);
+
+static ssize_t devmem_used_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct cnuasgpu_host_device *hd = dev_get_drvdata(dev);
+	u64 used;
+
+	mutex_lock(&hd->alloc_lock);
+	used = hd->used_bytes;
+	mutex_unlock(&hd->alloc_lock);
+	return sysfs_emit(buf, "%llu\n", used);
+}
+static DEVICE_ATTR_RO(devmem_used);
+
+/*
+ * The high-water mark of the bump allocator.
+ *
+ * Distinct from devmem_used, which counts live allocations. Offsets are
+ * never reused, so this is the figure that says how much of the arena
+ * can still be handed out: a workload that allocates and frees
+ * repeatedly leaves devmem_used low while this one climbs.
+ */
+static ssize_t devmem_reserved_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct cnuasgpu_host_device *hd = dev_get_drvdata(dev);
+	u64 reserved;
+
+	mutex_lock(&hd->alloc_lock);
+	reserved = hd->next_offset;
+	mutex_unlock(&hd->alloc_lock);
+	return sysfs_emit(buf, "%llu\n", reserved);
+}
+static DEVICE_ATTR_RO(devmem_reserved);
+
+/*
+ * Bytes of the arena actually committed to host pages. Distinct from
+ * devmem_used, which counts allocated address space: an unpinned
+ * allocation reserves offsets without committing memory until it is
+ * touched.
+ */
+static ssize_t resident_bytes_show(struct device *dev,
+				   struct device_attribute *attr, char *buf)
+{
+	struct cnuasgpu_host_device *hd = dev_get_drvdata(dev);
+	u64 resident;
+
+	mutex_lock(&hd->page_lock);
+	resident = hd->resident_bytes;
+	mutex_unlock(&hd->page_lock);
+	return sysfs_emit(buf, "%llu\n", resident);
+}
+static DEVICE_ATTR_RO(resident_bytes);
+
+static ssize_t pinned_bytes_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	struct cnuasgpu_host_device *hd = dev_get_drvdata(dev);
+	u64 pinned;
+
+	mutex_lock(&hd->alloc_lock);
+	pinned = hd->pinned_bytes;
+	mutex_unlock(&hd->alloc_lock);
+	return sysfs_emit(buf, "%llu\n", pinned);
+}
+static DEVICE_ATTR_RO(pinned_bytes);
+
+static ssize_t pinned_max_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	struct cnuasgpu_host_device *hd = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%llu\n",
+			  cnuasgpu_host_pinned ? hd->pinned_max_bytes : 0);
+}
+static DEVICE_ATTR_RO(pinned_max);
+
+static ssize_t caps_show(struct device *dev, struct device_attribute *attr,
+			 char *buf)
+{
+	return sysfs_emit(buf, "0x%08x\n", cnuasgpu_host_caps_mask());
+}
+static DEVICE_ATTR_RO(caps);
+
+static ssize_t zerocopy_show(struct device *dev, struct device_attribute *attr,
+			     char *buf)
+{
+	return sysfs_emit(buf, "%u\n", cnuasgpu_host_zerocopy ? 1 : 0);
+}
+static DEVICE_ATTR_RO(zerocopy);
+
+static ssize_t pinned_show(struct device *dev, struct device_attribute *attr,
+			   char *buf)
+{
+	return sysfs_emit(buf, "%u\n", cnuasgpu_host_pinned ? 1 : 0);
+}
+static DEVICE_ATTR_RO(pinned);
+
+static ssize_t dmabuf_show(struct device *dev, struct device_attribute *attr,
+			   char *buf)
+{
+	return sysfs_emit(buf, "%u\n",
+			  (cnuasgpu_host_caps_mask() &
+			   CNUASGPU_HOST_CAP_DMABUF) ? 1 : 0);
+}
+static DEVICE_ATTR_RO(dmabuf);
+
+static ssize_t async_show(struct device *dev, struct device_attribute *attr,
+			  char *buf)
+{
+	return sysfs_emit(buf, "%u\n", cnuasgpu_host_async ? 1 : 0);
+}
+static DEVICE_ATTR_RO(async);
+
+static ssize_t queue_depth_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%u\n",
+			  cnuasgpu_host_async ? cnuasgpu_host_queue_depth : 0);
+}
+static DEVICE_ATTR_RO(queue_depth);
+
+static ssize_t batch_max_show(struct device *dev, struct device_attribute *attr,
+			      char *buf)
+{
+	return sysfs_emit(buf, "%u\n",
+			  cnuasgpu_host_async ? cnuasgpu_host_batch_max : 0);
+}
+static DEVICE_ATTR_RO(batch_max);
+
+static ssize_t exports_show(struct device *dev, struct device_attribute *attr,
+			    char *buf)
+{
+	struct cnuasgpu_host_device *hd = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d\n", atomic_read(&hd->export_count));
+}
+static DEVICE_ATTR_RO(exports);
+
+static ssize_t opens_show(struct device *dev, struct device_attribute *attr,
+			  char *buf)
+{
+	struct cnuasgpu_host_device *hd = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d\n", atomic_read(&hd->open_count));
+}
+static DEVICE_ATTR_RO(opens);
+
+static ssize_t export_align_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%lu\n", PAGE_SIZE);
+}
+static DEVICE_ATTR_RO(export_align);
+
+/*
+ * Always 0. cnuasgpu.ko's peer_rdma attribute means "a dma-buf export
+ * from this node is a window of a PCI BAR, and an RDMA importer can
+ * treat it as peer memory". A host node exports host RAM, so the
+ * honest answer is no even though CNUASGPU_IOC_EXPORT_DMABUF works;
+ * the `dmabuf` attribute above is the one to read for that.
+ */
+static ssize_t peer_rdma_show(struct device *dev,
+			      struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "0\n");
+}
+static DEVICE_ATTR_RO(peer_rdma);
+
+static struct attribute *cnuasgpu_host_attrs[] = {
+	&dev_attr_backend.attr,
+	&dev_attr_devmem_size.attr,
+	&dev_attr_devmem_used.attr,
+	&dev_attr_devmem_reserved.attr,
+	&dev_attr_resident_bytes.attr,
+	&dev_attr_pinned_bytes.attr,
+	&dev_attr_pinned_max.attr,
+	&dev_attr_caps.attr,
+	&dev_attr_zerocopy.attr,
+	&dev_attr_pinned.attr,
+	&dev_attr_dmabuf.attr,
+	&dev_attr_async.attr,
+	&dev_attr_queue_depth.attr,
+	&dev_attr_batch_max.attr,
+	&dev_attr_exports.attr,
+	&dev_attr_opens.attr,
+	&dev_attr_export_align.attr,
+	&dev_attr_peer_rdma.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(cnuasgpu_host);
+
+/* ---- Module and device lifetime ------------------------------------- */
+
