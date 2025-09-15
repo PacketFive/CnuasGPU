@@ -1943,3 +1943,245 @@ ATTRIBUTE_GROUPS(cnuasgpu_host);
 
 /* ---- Module and device lifetime ------------------------------------- */
 
+static char *cnuasgpu_host_devnode(const struct device *dev, umode_t *mode)
+{
+	if (mode)
+		*mode = cnuasgpu_host_devnode_mode & 0777;
+	return NULL;
+}
+
+static void cnuasgpu_host_device_free(struct cnuasgpu_host_device *hd)
+{
+	unsigned long i;
+
+	if (!hd)
+		return;
+
+	if (hd->pages) {
+		for (i = 0; i < hd->arena_npages; i++)
+			if (hd->pages[i])
+				__free_pages(hd->pages[i], 0);
+		kvfree(hd->pages);
+	}
+	mutex_destroy(&hd->alloc_lock);
+	mutex_destroy(&hd->page_lock);
+	kfree(hd);
+}
+
+static struct cnuasgpu_host_device *cnuasgpu_host_device_add(int index)
+{
+	struct cnuasgpu_host_device *hd;
+	int rc;
+
+	hd = kzalloc(sizeof(*hd), GFP_KERNEL);
+	if (!hd)
+		return ERR_PTR(-ENOMEM);
+
+	hd->index = index;
+	hd->minor = index;
+	hd->arena_size = (u64)cnuasgpu_host_devmem_mb << 20;
+	hd->arena_npages = hd->arena_size >> PAGE_SHIFT;
+	hd->pinned_max_bytes = (u64)cnuasgpu_host_pinned_max_mb << 20;
+	mutex_init(&hd->alloc_lock);
+	mutex_init(&hd->page_lock);
+	INIT_LIST_HEAD(&hd->allocs);
+	atomic_set(&hd->export_count, 0);
+	atomic_set(&hd->open_count, 0);
+
+	/* Slot array only: the pages themselves are committed on first
+	 * touch, so a large declared arena costs pointers rather than
+	 * memory. */
+	hd->pages = kvcalloc(hd->arena_npages, sizeof(*hd->pages), GFP_KERNEL);
+	if (!hd->pages) {
+		rc = -ENOMEM;
+		goto err_free;
+	}
+
+	cdev_init(&hd->cdev, &cnuasgpu_host_fops);
+	hd->cdev.owner = THIS_MODULE;
+	rc = cdev_add(&hd->cdev, MKDEV(MAJOR(cnuasgpu_host_devt), hd->minor), 1);
+	if (rc)
+		goto err_free;
+
+	hd->dev = device_create_with_groups(cnuasgpu_host_class, NULL,
+					    MKDEV(MAJOR(cnuasgpu_host_devt),
+						  hd->minor),
+					    hd, cnuasgpu_host_groups,
+					    CNUASGPU_HOST_NODE_FMT, index);
+	if (IS_ERR(hd->dev)) {
+		rc = PTR_ERR(hd->dev);
+		goto err_cdev_del;
+	}
+
+	return hd;
+
+err_cdev_del:
+	cdev_del(&hd->cdev);
+err_free:
+	cnuasgpu_host_device_free(hd);
+	return ERR_PTR(rc);
+}
+
+static void cnuasgpu_host_device_del(struct cnuasgpu_host_device *hd)
+{
+	int opens = atomic_read(&hd->open_count);
+	int exports = atomic_read(&hd->export_count);
+
+	/*
+	 * Neither of these can be non-zero: an open descriptor and a
+	 * live dma-buf export each hold a reference on this module, so
+	 * module_exit cannot run while either exists. The warnings exist
+	 * so that a future change which breaks that invariant is loud
+	 * rather than silently reclaiming memory somebody is using.
+	 */
+	WARN_ON(opens);
+	WARN_ON(exports);
+
+	device_destroy(cnuasgpu_host_class,
+		       MKDEV(MAJOR(cnuasgpu_host_devt), hd->minor));
+	cdev_del(&hd->cdev);
+	cnuasgpu_host_device_free(hd);
+}
+
+static int cnuasgpu_host_check_params(void)
+{
+	if (cnuasgpu_host_devices < 1 ||
+	    cnuasgpu_host_devices > CNUASGPU_HOST_MAX_DEVICES) {
+		pr_err("cnuasgpu_host: devices=%u out of range (1-%u)\n",
+		       cnuasgpu_host_devices, CNUASGPU_HOST_MAX_DEVICES);
+		return -EINVAL;
+	}
+	if (cnuasgpu_host_devmem_mb < CNUASGPU_HOST_DEVMEM_MB_MIN ||
+	    cnuasgpu_host_devmem_mb > CNUASGPU_HOST_DEVMEM_MB_MAX) {
+		pr_err("cnuasgpu_host: devmem_mb=%u out of range (%u-%u)\n",
+		       cnuasgpu_host_devmem_mb, CNUASGPU_HOST_DEVMEM_MB_MIN,
+		       CNUASGPU_HOST_DEVMEM_MB_MAX);
+		return -EINVAL;
+	}
+	if (cnuasgpu_host_pinned &&
+	    cnuasgpu_host_pinned_max_mb > cnuasgpu_host_devmem_mb) {
+		/* Pinned allocations come out of the arena, so a ceiling
+		 * above it could never be reached and would misreport
+		 * the limit through the capability ioctl. With pinning
+		 * disabled the ceiling is not used at all and is left
+		 * alone rather than made a reason to refuse to load. */
+		pr_err("cnuasgpu_host: pinned_max_mb=%u exceeds devmem_mb=%u\n",
+		       cnuasgpu_host_pinned_max_mb, cnuasgpu_host_devmem_mb);
+		return -EINVAL;
+	}
+	if (cnuasgpu_host_queue_depth < CNUASGPU_HOST_QDEPTH_MIN ||
+	    cnuasgpu_host_queue_depth > CNUASGPU_HOST_QDEPTH_MAX) {
+		pr_err("cnuasgpu_host: queue_depth=%u out of range (%u-%u)\n",
+		       cnuasgpu_host_queue_depth, CNUASGPU_HOST_QDEPTH_MIN,
+		       CNUASGPU_HOST_QDEPTH_MAX);
+		return -EINVAL;
+	}
+	if (cnuasgpu_host_batch_max < CNUASGPU_HOST_BATCH_MIN ||
+	    cnuasgpu_host_batch_max > CNUASGPU_HOST_BATCH_MAX) {
+		pr_err("cnuasgpu_host: batch_max=%u out of range (%u-%u)\n",
+		       cnuasgpu_host_batch_max, CNUASGPU_HOST_BATCH_MIN,
+		       CNUASGPU_HOST_BATCH_MAX);
+		return -EINVAL;
+	}
+	if (cnuasgpu_host_devnode_mode & ~0777u) {
+		pr_err("cnuasgpu_host: devnode_mode=0%o is not a permission mask\n",
+		       cnuasgpu_host_devnode_mode);
+		return -EINVAL;
+	}
+	if (cnuasgpu_host_dmabuf && !cnuasgpu_host_pinned)
+		pr_warn("cnuasgpu_host: dmabuf=Y with pinned=N; export needs a pinned allocation, so the capability is reported absent\n");
+	return 0;
+}
+
+static int __init cnuasgpu_host_init(void)
+{
+	unsigned int i;
+	int rc;
+
+	rc = cnuasgpu_host_check_params();
+	if (rc)
+		return rc;
+
+	rc = alloc_chrdev_region(&cnuasgpu_host_devt, 0, cnuasgpu_host_devices,
+				 CNUASGPU_HOST_DRV_NAME);
+	if (rc)
+		return rc;
+
+	cnuasgpu_host_class = class_create(CNUASGPU_HOST_DRV_NAME);
+	if (IS_ERR(cnuasgpu_host_class)) {
+		rc = PTR_ERR(cnuasgpu_host_class);
+		goto err_chrdev;
+	}
+	cnuasgpu_host_class->devnode = cnuasgpu_host_devnode;
+
+	if (cnuasgpu_host_async) {
+		cnuasgpu_host_wq = alloc_workqueue("cnuasgpu_host",
+						   WQ_UNBOUND, 0);
+		if (!cnuasgpu_host_wq) {
+			rc = -ENOMEM;
+			goto err_class;
+		}
+	}
+
+	cnuasgpu_host_devs = kcalloc(cnuasgpu_host_devices,
+				     sizeof(*cnuasgpu_host_devs), GFP_KERNEL);
+	if (!cnuasgpu_host_devs) {
+		rc = -ENOMEM;
+		goto err_wq;
+	}
+
+	for (i = 0; i < cnuasgpu_host_devices; i++) {
+		struct cnuasgpu_host_device *hd = cnuasgpu_host_device_add(i);
+
+		if (IS_ERR(hd)) {
+			rc = PTR_ERR(hd);
+			goto err_devs;
+		}
+		cnuasgpu_host_devs[i] = hd;
+		cnuasgpu_host_ndevs++;
+	}
+
+	pr_info("cnuasgpu_host: %u node(s) /dev/cnuasgpu_host0..%u, arena %u MiB, caps 0x%08x\n",
+		cnuasgpu_host_ndevs, cnuasgpu_host_ndevs - 1,
+		cnuasgpu_host_devmem_mb, cnuasgpu_host_caps_mask());
+	return 0;
+
+err_devs:
+	while (cnuasgpu_host_ndevs--)
+		cnuasgpu_host_device_del(cnuasgpu_host_devs[cnuasgpu_host_ndevs]);
+	cnuasgpu_host_ndevs = 0;
+	kfree(cnuasgpu_host_devs);
+	cnuasgpu_host_devs = NULL;
+err_wq:
+	if (cnuasgpu_host_wq) {
+		destroy_workqueue(cnuasgpu_host_wq);
+		cnuasgpu_host_wq = NULL;
+	}
+err_class:
+	class_destroy(cnuasgpu_host_class);
+err_chrdev:
+	unregister_chrdev_region(cnuasgpu_host_devt, cnuasgpu_host_devices);
+	return rc;
+}
+
+static void __exit cnuasgpu_host_exit(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < cnuasgpu_host_ndevs; i++)
+		cnuasgpu_host_device_del(cnuasgpu_host_devs[i]);
+	kfree(cnuasgpu_host_devs);
+	cnuasgpu_host_devs = NULL;
+	cnuasgpu_host_ndevs = 0;
+
+	if (cnuasgpu_host_wq) {
+		destroy_workqueue(cnuasgpu_host_wq);
+		cnuasgpu_host_wq = NULL;
+	}
+	class_destroy(cnuasgpu_host_class);
+	unregister_chrdev_region(cnuasgpu_host_devt, cnuasgpu_host_devices);
+	pr_info("cnuasgpu_host: module unloaded\n");
+}
+
+module_init(cnuasgpu_host_init);
+module_exit(cnuasgpu_host_exit);
