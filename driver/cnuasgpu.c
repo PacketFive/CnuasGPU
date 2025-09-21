@@ -6,20 +6,29 @@
 #include <linux/cdev.h>
 #include <linux/delay.h>
 #include <linux/device.h>
+#include <linux/dma-buf.h>
+#include <linux/dma-mapping.h>
+#include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/idr.h>
 #include <linux/init.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/iosys-map.h>
 #include <linux/kernel.h>
+#include <linux/kref.h>
 #include <linux/list.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/overflow.h>
 #include <linux/pci.h>
+#include <linux/rwsem.h>
+#include <linux/scatterlist.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
+#include <linux/version.h>
 #include <linux/wait.h>
 
 #include "cnuasgpu.h"
@@ -28,6 +37,15 @@ MODULE_LICENSE("GPL");
 MODULE_AUTHOR("PacketFive / Project Cnuas");
 MODULE_DESCRIPTION("CnuasGPU virtual GPU driver");
 MODULE_VERSION(CNUASGPU_DRV_VERSION);
+/* The namespace argument became a string literal in 6.13; before that it
+ * was a bare token that the macro stringified itself. Getting it wrong
+ * builds cleanly and then fails at modpost, so the guard is not
+ * cosmetic. */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
+MODULE_IMPORT_NS("DMA_BUF");
+#else
+MODULE_IMPORT_NS(DMA_BUF);
+#endif
 
 static dev_t cnuasgpu_devt;
 static struct class *cnuasgpu_class;
@@ -53,6 +71,97 @@ static inline void cnuasgpu_write(struct cnuasgpu_device *hd, u32 reg, u32 val)
 	writel(val, hd->bar0 + reg);
 }
 
+/* ---- Device and allocation lifetime ---------------------------------
+ *
+ * A dma-buf export (see the peer-memory section further down) can
+ * outlive both the /dev/cnuasgpuN file that created it and the PCI
+ * bind of the device it points into. Two reference counts make that
+ * safe:
+ *
+ *   struct cnuasgpu_device::ref  one for the driver bind, one per
+ *                                live export. BAR1 stays iomapped and
+ *                                its PCI regions stay claimed until
+ *                                this hits zero, so an established
+ *                                iomem mapping never dangles.
+ *
+ *   struct cnuasgpu_alloc_node::ref  one for the owning file, one per
+ *                                live export of any subrange.
+ *
+ * Neither count lets a consumer touch a device that is physically
+ * gone: cnuasgpu_remove() sets hd->removed under hd->removed_sem and
+ * every dma-buf entry point rechecks it.
+ */
+
+static void cnuasgpu_dev_release(struct kref *kref)
+{
+	struct cnuasgpu_device *hd =
+		container_of(kref, struct cnuasgpu_device, ref);
+	struct pci_dev *pdev = hd->pdev;
+
+	if (hd->bar1)
+		pci_iounmap(pdev, hd->bar1);
+	if (hd->bar0)
+		pci_iounmap(pdev, hd->bar0);
+	if (hd->regions_held)
+		pci_release_regions(pdev);
+
+	kfree(hd);
+	pci_dev_put(pdev);
+}
+
+static inline struct cnuasgpu_device *cnuasgpu_dev_get(struct cnuasgpu_device *hd)
+{
+	kref_get(&hd->ref);
+	return hd;
+}
+
+static inline void cnuasgpu_dev_put(struct cnuasgpu_device *hd)
+{
+	kref_put(&hd->ref, cnuasgpu_dev_release);
+}
+
+/*
+ * Enter a section that touches the device: BAR MMIO, BAR physical
+ * addresses, anything that stops being real once the PCI device is
+ * unbound. Pairs with cnuasgpu_dev_exit(). cnuasgpu_remove() takes
+ * the same lock for write, so entering after removal fails and
+ * removal waits for sections already in flight.
+ */
+static int cnuasgpu_dev_enter(struct cnuasgpu_device *hd)
+{
+	down_read(&hd->removed_sem);
+	if (hd->removed) {
+		up_read(&hd->removed_sem);
+		return -ENODEV;
+	}
+	return 0;
+}
+
+static void cnuasgpu_dev_exit(struct cnuasgpu_device *hd)
+{
+	up_read(&hd->removed_sem);
+}
+
+/* Caller must hold hd->alloc_lock. */
+static void cnuasgpu_alloc_release(struct kref *kref)
+{
+	struct cnuasgpu_alloc_node *node =
+		container_of(kref, struct cnuasgpu_alloc_node, ref);
+	struct cnuasgpu_device *hd = node->hd;
+
+	lockdep_assert_held(&hd->alloc_lock);
+
+	list_del(&node->node);
+	hd->used_bytes -= node->size;
+	kfree(node);
+}
+
+/* Drop a reference while holding hd->alloc_lock. */
+static inline void cnuasgpu_alloc_put_locked(struct cnuasgpu_alloc_node *node)
+{
+	kref_put(&node->ref, cnuasgpu_alloc_release);
+}
+
 static int cnuasgpu_open(struct inode *inode, struct file *filp)
 {
 	struct cnuasgpu_device *hd;
@@ -63,7 +172,12 @@ static int cnuasgpu_open(struct inode *inode, struct file *filp)
 	fctx = kzalloc(sizeof(*fctx), GFP_KERNEL);
 	if (!fctx)
 		return -ENOMEM;
-	fctx->hd = hd;
+	/*
+	 * The open file keeps hd alive on its own so an ioctl racing
+	 * PCI removal finds a live (if -ENODEV-flagged) struct rather
+	 * than freed memory.
+	 */
+	fctx->hd = cnuasgpu_dev_get(hd);
 	INIT_LIST_HEAD(&fctx->allocs);
 
 	filp->private_data = fctx;
@@ -77,15 +191,26 @@ static int cnuasgpu_release(struct inode *inode, struct file *filp)
 	struct cnuasgpu_alloc_node *node, *tmp;
 	u64 reclaimed = 0;
 	unsigned int reclaimed_n = 0;
+	unsigned int orphaned_n = 0;
 
 	mutex_lock(&hd->alloc_lock);
 	list_for_each_entry_safe(node, tmp, &fctx->allocs, fnode) {
-		list_del(&node->node);
 		list_del(&node->fnode);
-		hd->used_bytes -= node->size;
+		node->owner_gone = true;
+		if (node->export_count) {
+			/*
+			 * Still exported. The range keeps its BAR1
+			 * bytes and its used_bytes accounting until
+			 * the last dma-buf reference goes away; the
+			 * fd the consumer holds stays valid.
+			 */
+			orphaned_n++;
+			cnuasgpu_alloc_put_locked(node);
+			continue;
+		}
 		reclaimed += node->size;
 		reclaimed_n++;
-		kfree(node);
+		cnuasgpu_alloc_put_locked(node);
 	}
 	mutex_unlock(&hd->alloc_lock);
 
@@ -93,8 +218,13 @@ static int cnuasgpu_release(struct inode *inode, struct file *filp)
 		dev_dbg(&hd->pdev->dev,
 			"release: reclaimed %u allocations (%llu bytes)\n",
 			reclaimed_n, reclaimed);
+	if (orphaned_n)
+		dev_dbg(&hd->pdev->dev,
+			"release: %u allocations still exported, deferred\n",
+			orphaned_n);
 
 	kfree(fctx);
+	cnuasgpu_dev_put(hd);
 	return 0;
 }
 
@@ -142,6 +272,8 @@ static int cnuasgpu_alloc(struct cnuasgpu_fctx *fctx, void __user *arg)
 		goto out;
 	}
 
+	kref_init(&node->ref);
+	node->hd = hd;
 	node->offset = hd->next_offset;
 	node->size = req.size;
 	list_add(&node->node, &hd->allocs);
@@ -175,14 +307,24 @@ static int cnuasgpu_free(struct cnuasgpu_fctx *fctx, void __user *arg)
 
 	mutex_lock(&hd->alloc_lock);
 	list_for_each_entry_safe(node, tmp, &fctx->allocs, fnode) {
-		if (node->offset == offset) {
-			list_del(&node->node);
-			list_del(&node->fnode);
-			hd->used_bytes -= node->size;
-			kfree(node);
-			rc = 0;
+		if (node->offset != offset)
+			continue;
+		if (node->export_count) {
+			/*
+			 * An explicit free of a range that still has
+			 * live dma-buf exports is a consumer bug, not
+			 * something to paper over: the importer would
+			 * keep reading BAR1 bytes that the allocator
+			 * had handed to somebody else.
+			 */
+			rc = -EBUSY;
 			break;
 		}
+		list_del(&node->fnode);
+		node->owner_gone = true;
+		cnuasgpu_alloc_put_locked(node);
+		rc = 0;
+		break;
 	}
 	mutex_unlock(&hd->alloc_lock);
 	return rc;
