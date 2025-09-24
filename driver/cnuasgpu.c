@@ -390,6 +390,481 @@ static int cnuasgpu_memcpy(struct cnuasgpu_device *hd, void __user *arg)
 	return 0;
 }
 
+/* ---- Peer memory: dma-buf export of a BAR1 subrange -----------------
+ *
+ * This is the CnuasGPU half of the Cnuas peer-memory path. It is a
+ * plain dma-buf exporter over a window of the device's PCI BAR1,
+ * NOT the legacy out-of-tree ib_register_peer_memory_client shim
+ * that nvidia-peermem implements: the pinned Cnuas kernel carries
+ * ib_device_ops.reg_user_mr_dmabuf and UVERBS_METHOD_REG_DMABUF_MR,
+ * so an RDMA provider imports this fd through the standard verbs
+ * ibv_reg_dmabuf_mr() call and no side-channel registration API is
+ * needed.
+ *
+ * The exported memory is device MMIO. Importers are told so:
+ *
+ *   .vmap        hands back an iosys_map tagged is_iomem, so the
+ *                importer is forced through iosys_map_memcpy_to/from
+ *                (memcpy_toio/fromio) rather than a plain memcpy.
+ *   .mmap        uses io_remap_pfn_range with a write-combining
+ *                pgprot, and covers only the exported subrange.
+ *   .map_dma_buf attempts a real peer-to-peer mapping with
+ *                dma_map_resource() and fails cleanly when the
+ *                importer is not peer2peer-capable or the platform
+ *                cannot represent the BAR. The Cnuas software RNIC
+ *                importer never needs this path -- it copies through
+ *                the vmap -- so a failure here is not fatal to the
+ *                Cnuas peer-memory story.
+ */
+
+struct cnuasgpu_export {
+	struct cnuasgpu_device *hd;
+	struct cnuasgpu_alloc_node *node;
+	u64 offset;		/* absolute BAR1 offset of the window */
+	u64 size;
+	u32 flags;
+
+	struct mutex lock;	/* guards the two counts below */
+	unsigned int vmap_count;
+	unsigned int cpu_access_count;
+};
+
+/*
+ * Take hd->removed_sem for read and confirm the PCI device is still
+ * bound. Every dma-buf entry point that dereferences BAR1 goes
+ * through this, so a surprise removal turns into -ENODEV instead of
+ * MMIO reads against a device that is no longer there.
+ */
+static int cnuasgpu_export_enter(struct cnuasgpu_export *exp)
+{
+	return cnuasgpu_dev_enter(exp->hd);
+}
+
+static void cnuasgpu_export_exit(struct cnuasgpu_export *exp)
+{
+	cnuasgpu_dev_exit(exp->hd);
+}
+
+static int cnuasgpu_dmabuf_attach(struct dma_buf *dmabuf,
+				  struct dma_buf_attachment *attach)
+{
+	struct cnuasgpu_export *exp = dmabuf->priv;
+	int rc;
+
+	rc = cnuasgpu_export_enter(exp);
+	if (rc)
+		return rc;
+	cnuasgpu_export_exit(exp);
+	return 0;
+}
+
+static struct sg_table *cnuasgpu_dmabuf_map(struct dma_buf_attachment *attach,
+					    enum dma_data_direction dir)
+{
+	struct cnuasgpu_export *exp = attach->dmabuf->priv;
+	struct sg_table *sgt;
+	dma_addr_t dma_addr;
+	phys_addr_t phys;
+	int rc;
+
+	/*
+	 * BAR MMIO has no struct page behind it, so the only honest
+	 * mapping is a peer-to-peer one. An importer that did not ask
+	 * for peer2peer would silently treat the result as normal
+	 * system memory.
+	 */
+	if (!attach->peer2peer)
+		return ERR_PTR(-EOPNOTSUPP);
+
+	rc = cnuasgpu_export_enter(exp);
+	if (rc)
+		return ERR_PTR(rc);
+
+	/*
+	 * A read-only export must not hand out a mapping the importer
+	 * can write through, and scatterlist lengths are unsigned int:
+	 * a range of 4 GiB or more would be published truncated while
+	 * the full span stayed mapped.
+	 */
+	if ((exp->flags & CNUASGPU_EXPORT_F_RDONLY) &&
+	    (dir == DMA_TO_DEVICE || dir == DMA_BIDIRECTIONAL)) {
+		rc = -EPERM;
+		goto err_exit;
+	}
+	if (exp->size > (u64)UINT_MAX) {
+		rc = -EOPNOTSUPP;
+		goto err_exit;
+	}
+
+	sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
+	if (!sgt) {
+		rc = -ENOMEM;
+		goto err_exit;
+	}
+
+	rc = sg_alloc_table(sgt, 1, GFP_KERNEL);
+	if (rc)
+		goto err_free_sgt;
+
+	phys = exp->hd->bar1_phys + exp->offset;
+	dma_addr = dma_map_resource(attach->dev, phys, (size_t)exp->size, dir,
+				    DMA_ATTR_SKIP_CPU_SYNC);
+	if (dma_mapping_error(attach->dev, dma_addr)) {
+		/*
+		 * No IOMMU route from the importer to this BAR. Fail
+		 * safely rather than handing back a bogus address --
+		 * the Cnuas RNIC importer does not use this path.
+		 */
+		rc = -EOPNOTSUPP;
+		goto err_free_table;
+	}
+
+	sg_dma_address(sgt->sgl) = dma_addr;
+	sg_dma_len(sgt->sgl) = (unsigned int)exp->size;
+	sgt->nents = 1;
+
+	cnuasgpu_export_exit(exp);
+	return sgt;
+
+err_free_table:
+	sg_free_table(sgt);
+err_free_sgt:
+	kfree(sgt);
+err_exit:
+	cnuasgpu_export_exit(exp);
+	return ERR_PTR(rc);
+}
+
+static void cnuasgpu_dmabuf_unmap(struct dma_buf_attachment *attach,
+				  struct sg_table *sgt,
+				  enum dma_data_direction dir)
+{
+	if (!sgt)
+		return;
+
+	if (sgt->nents)
+		dma_unmap_resource(attach->dev, sg_dma_address(sgt->sgl),
+				   sg_dma_len(sgt->sgl), dir,
+				   DMA_ATTR_SKIP_CPU_SYNC);
+	sg_free_table(sgt);
+	kfree(sgt);
+}
+
+static int cnuasgpu_dmabuf_mmap(struct dma_buf *dmabuf,
+				struct vm_area_struct *vma)
+{
+	struct cnuasgpu_export *exp = dmabuf->priv;
+	unsigned long size = vma->vm_end - vma->vm_start;
+	unsigned long pgoff = vma->vm_pgoff;
+	u64 window_off;
+	int rc;
+
+	if (size == 0 || (size & ~PAGE_MASK))
+		return -EINVAL;
+	if (pgoff > (exp->size >> PAGE_SHIFT))
+		return -EINVAL;
+
+	window_off = (u64)pgoff << PAGE_SHIFT;
+	if (window_off + size > exp->size)
+		return -EINVAL;
+
+	if ((exp->flags & CNUASGPU_EXPORT_F_RDONLY) &&
+	    (vma->vm_flags & VM_WRITE))
+		return -EPERM;
+
+	rc = cnuasgpu_export_enter(exp);
+	if (rc)
+		return rc;
+
+	if (exp->flags & CNUASGPU_EXPORT_F_RDONLY)
+		vm_flags_clear(vma, VM_MAYWRITE);
+
+	vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
+	rc = io_remap_pfn_range(vma, vma->vm_start,
+				(exp->hd->bar1_phys + exp->offset +
+				 window_off) >> PAGE_SHIFT,
+				size, vma->vm_page_prot);
+	cnuasgpu_export_exit(exp);
+	return rc;
+}
+
+static int cnuasgpu_dmabuf_vmap(struct dma_buf *dmabuf, struct iosys_map *map)
+{
+	struct cnuasgpu_export *exp = dmabuf->priv;
+	int rc;
+
+	rc = cnuasgpu_export_enter(exp);
+	if (rc)
+		return rc;
+
+	/*
+	 * BAR1 is already iomapped for the whole device; the export
+	 * is a window into it, so there is nothing to establish here
+	 * beyond handing back the tagged pointer. Flagging it iomem
+	 * is what keeps importers off plain memcpy.
+	 */
+	iosys_map_set_vaddr_iomem(map, exp->hd->bar1 + exp->offset);
+
+	mutex_lock(&exp->lock);
+	exp->vmap_count++;
+	mutex_unlock(&exp->lock);
+
+	cnuasgpu_export_exit(exp);
+	return 0;
+}
+
+static void cnuasgpu_dmabuf_vunmap(struct dma_buf *dmabuf,
+				   struct iosys_map *map)
+{
+	struct cnuasgpu_export *exp = dmabuf->priv;
+
+	mutex_lock(&exp->lock);
+	if (!WARN_ON(exp->vmap_count == 0))
+		exp->vmap_count--;
+	mutex_unlock(&exp->lock);
+
+	iosys_map_clear(map);
+}
+
+static int cnuasgpu_dmabuf_begin_cpu_access(struct dma_buf *dmabuf,
+					    enum dma_data_direction dir)
+{
+	struct cnuasgpu_export *exp = dmabuf->priv;
+	int rc;
+
+	if ((exp->flags & CNUASGPU_EXPORT_F_RDONLY) &&
+	    (dir == DMA_TO_DEVICE || dir == DMA_BIDIRECTIONAL))
+		return -EPERM;
+
+	rc = cnuasgpu_export_enter(exp);
+	if (rc)
+		return rc;
+
+	/*
+	 * Uncached device MMIO: there are no CPU cache lines to
+	 * invalidate or write back. The count exists so a missing
+	 * end_cpu_access shows up as a warning at release rather
+	 * than as silence.
+	 */
+	mutex_lock(&exp->lock);
+	exp->cpu_access_count++;
+	mutex_unlock(&exp->lock);
+
+	cnuasgpu_export_exit(exp);
+	return 0;
+}
+
+static int cnuasgpu_dmabuf_end_cpu_access(struct dma_buf *dmabuf,
+					  enum dma_data_direction dir)
+{
+	struct cnuasgpu_export *exp = dmabuf->priv;
+	int rc = 0;
+
+	mutex_lock(&exp->lock);
+	if (exp->cpu_access_count == 0)
+		rc = -EINVAL;
+	else
+		exp->cpu_access_count--;
+	mutex_unlock(&exp->lock);
+
+	return rc;
+}
+
+static void cnuasgpu_dmabuf_release(struct dma_buf *dmabuf)
+{
+	struct cnuasgpu_export *exp = dmabuf->priv;
+	struct cnuasgpu_device *hd = exp->hd;
+	struct cnuasgpu_alloc_node *node = exp->node;
+
+	WARN_ON(exp->vmap_count);
+	if (exp->cpu_access_count)
+		pr_debug("cnuasgpu: export released with %u unmatched begin_cpu_access\n",
+			 exp->cpu_access_count);
+
+	mutex_lock(&hd->alloc_lock);
+	node->export_count--;
+	/*
+	 * Drops the export's reference. If the owning file is already
+	 * gone this is the last one and the range is reclaimed here,
+	 * which is exactly the orphan case: the consumer outlived the
+	 * process that allocated the memory.
+	 */
+	cnuasgpu_alloc_put_locked(node);
+	mutex_unlock(&hd->alloc_lock);
+
+	atomic_dec(&hd->export_count);
+	mutex_destroy(&exp->lock);
+	kfree(exp);
+	cnuasgpu_dev_put(hd);
+}
+
+static const struct dma_buf_ops cnuasgpu_dmabuf_ops = {
+	.attach           = cnuasgpu_dmabuf_attach,
+	.map_dma_buf      = cnuasgpu_dmabuf_map,
+	.unmap_dma_buf    = cnuasgpu_dmabuf_unmap,
+	.release          = cnuasgpu_dmabuf_release,
+	.mmap             = cnuasgpu_dmabuf_mmap,
+	.vmap             = cnuasgpu_dmabuf_vmap,
+	.vunmap           = cnuasgpu_dmabuf_vunmap,
+	.begin_cpu_access = cnuasgpu_dmabuf_begin_cpu_access,
+	.end_cpu_access   = cnuasgpu_dmabuf_end_cpu_access,
+};
+
+/*
+ * Find the caller's allocation that fully contains [off, off+size).
+ * Caller holds hd->alloc_lock. Returns NULL when the range crosses
+ * an allocation boundary or belongs to somebody else -- exporting a
+ * range this file does not own is exactly the hole a peer-memory
+ * interface must not have.
+ */
+static struct cnuasgpu_alloc_node *
+cnuasgpu_find_owned_range(struct cnuasgpu_fctx *fctx, u64 off, u64 size)
+{
+	struct cnuasgpu_alloc_node *node;
+
+	list_for_each_entry(node, &fctx->allocs, fnode) {
+		if (off < node->offset)
+			continue;
+		if (off - node->offset > node->size)
+			continue;
+		if (size > node->size - (off - node->offset))
+			continue;
+		return node;
+	}
+	return NULL;
+}
+
+static int cnuasgpu_export_dmabuf(struct cnuasgpu_fctx *fctx, void __user *arg)
+{
+	DEFINE_DMA_BUF_EXPORT_INFO(exp_info);
+	struct cnuasgpu_device *hd = fctx->hd;
+	struct cnuasgpu_export_dmabuf req;
+	struct cnuasgpu_alloc_node *node;
+	struct cnuasgpu_export *exp;
+	struct dma_buf *dmabuf;
+	int fd;
+	int rc;
+
+	if (copy_from_user(&req, arg, sizeof(req)))
+		return -EFAULT;
+
+	rc = cnuasgpu_export_check(&req, PAGE_SIZE, hd->bar1_size);
+	if (rc)
+		return rc;
+
+	exp = kzalloc(sizeof(*exp), GFP_KERNEL);
+	if (!exp)
+		return -ENOMEM;
+	mutex_init(&exp->lock);
+
+	mutex_lock(&hd->alloc_lock);
+	if (hd->removed) {
+		mutex_unlock(&hd->alloc_lock);
+		rc = -ENODEV;
+		goto err_free_exp;
+	}
+	node = cnuasgpu_find_owned_range(fctx, req.dev_offset, req.size);
+	if (!node) {
+		mutex_unlock(&hd->alloc_lock);
+		rc = -ENOENT;
+		goto err_free_exp;
+	}
+	kref_get(&node->ref);
+	node->export_count++;
+	mutex_unlock(&hd->alloc_lock);
+
+	exp->hd = cnuasgpu_dev_get(hd);
+	exp->node = node;
+	exp->offset = req.dev_offset;
+	exp->size = req.size;
+	exp->flags = req.flags;
+	atomic_inc(&hd->export_count);
+
+	exp_info.ops = &cnuasgpu_dmabuf_ops;
+	exp_info.size = req.size;
+	exp_info.flags = O_RDWR;
+	exp_info.priv = exp;
+
+	dmabuf = dma_buf_export(&exp_info);
+	if (IS_ERR(dmabuf)) {
+		rc = PTR_ERR(dmabuf);
+		goto err_drop_refs;
+	}
+
+	fd = get_unused_fd_flags((req.flags & CNUASGPU_EXPORT_F_CLOEXEC) ?
+				 O_CLOEXEC : 0);
+	if (fd < 0) {
+		rc = fd;
+		/* Runs cnuasgpu_dmabuf_release, which owns the
+		 * teardown of everything set up above. */
+		dma_buf_put(dmabuf);
+		goto err_free_nothing;
+	}
+
+	req.fd = fd;
+	if (copy_to_user(arg, &req, sizeof(req))) {
+		put_unused_fd(fd);
+		dma_buf_put(dmabuf);
+		rc = -EFAULT;
+		goto err_free_nothing;
+	}
+
+	/* Past this point the fd is the consumer's and nothing here
+	 * may unwind it. */
+	fd_install(fd, dmabuf->file);
+	return 0;
+
+err_drop_refs:
+	mutex_lock(&hd->alloc_lock);
+	node->export_count--;
+	cnuasgpu_alloc_put_locked(node);
+	mutex_unlock(&hd->alloc_lock);
+	atomic_dec(&hd->export_count);
+	/* Last, because everything above dereferences hd. */
+	cnuasgpu_dev_put(hd);
+err_free_exp:
+	mutex_destroy(&exp->lock);
+	kfree(exp);
+	return rc;
+err_free_nothing:
+	return rc;
+}
+
+static bool cnuasgpu_peer_rdma_supported(void)
+{
+	/*
+	 * Only claim the capability when the exporter is actually
+	 * compiled in. CONFIG_DMA_SHARED_BUFFER=n turns dma_buf_export
+	 * into a stub, and advertising peer RDMA in that build would
+	 * have consumers plan around a path that cannot work.
+	 */
+	return IS_ENABLED(CONFIG_DMA_SHARED_BUFFER);
+}
+
+static int cnuasgpu_get_caps(struct cnuasgpu_device *hd, void __user *arg)
+{
+	struct cnuasgpu_caps caps;
+
+	if (copy_from_user(&caps, arg, sizeof(caps)))
+		return -EFAULT;
+	if (caps.abi_version != CNUASGPU_CAPS_ABI_VERSION)
+		return -EINVAL;
+	if (caps.reserved[0] || caps.reserved[1])
+		return -EINVAL;
+
+	memset(&caps, 0, sizeof(caps));
+	caps.abi_version = CNUASGPU_CAPS_ABI_VERSION;
+	caps.caps = CNUASGPU_CAP_LINK;
+	if (cnuasgpu_peer_rdma_supported())
+		caps.caps |= CNUASGPU_CAP_PEER_RDMA_DMABUF;
+	caps.export_align = PAGE_SIZE;
+	caps.export_max = hd->bar1_size;
+
+	if (copy_to_user(arg, &caps, sizeof(caps)))
+		return -EFAULT;
+	return 0;
+}
+
 static long cnuasgpu_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
 	struct cnuasgpu_fctx *fctx = filp->private_data;
