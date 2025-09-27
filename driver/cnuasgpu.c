@@ -870,25 +870,65 @@ static long cnuasgpu_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 	struct cnuasgpu_fctx *fctx = filp->private_data;
 	struct cnuasgpu_device *hd = fctx->hd;
 	void __user *p = (void __user *)arg;
+	long rc;
 
 	switch (cmd) {
-	case CNUASGPU_IOC_INFO:
-		return cnuasgpu_get_info(hd, p);
+	/*
+	 * Commands that touch no MMIO and no BAR address run without
+	 * the removal lock. ALLOC and FREE only move bookkeeping;
+	 * CAPS answers from driver state. EXPORT_DMABUF rechecks
+	 * hd->removed under alloc_lock itself, because holding the
+	 * removal lock across dma_buf_export() would nest it under
+	 * the dma-buf machinery for no benefit.
+	 */
 	case CNUASGPU_IOC_ALLOC:
 		return cnuasgpu_alloc(fctx, p);
 	case CNUASGPU_IOC_FREE:
 		return cnuasgpu_free(fctx, p);
-	case CNUASGPU_IOC_MEMCPY:
-		return cnuasgpu_memcpy(hd, p);
-	case CNUASGPU_IOC_LINK_STATUS:
-		return cnuasgpu_link_status(hd, p);
-	case CNUASGPU_IOC_LINK_SEND:
-		return cnuasgpu_link_send(hd, p);
-	case CNUASGPU_IOC_LINK_RECV:
-		return cnuasgpu_link_recv(hd, p);
-	default:
-		return -ENOTTY;
+	case CNUASGPU_IOC_CAPS:
+		return cnuasgpu_get_caps(hd, p);
+	case CNUASGPU_IOC_EXPORT_DMABUF:
+		return cnuasgpu_export_dmabuf(fctx, p);
 	}
+
+	/*
+	 * Everything below reads or writes the device. LINK_RECV can
+	 * block indefinitely, so it takes the cheap check rather than
+	 * pinning the removal lock for the length of a wait.
+	 */
+	if (cmd == CNUASGPU_IOC_LINK_STATUS ||
+	    cmd == CNUASGPU_IOC_LINK_SEND ||
+	    cmd == CNUASGPU_IOC_LINK_RECV) {
+		if (READ_ONCE(hd->removed))
+			return -ENODEV;
+		switch (cmd) {
+		case CNUASGPU_IOC_LINK_STATUS:
+			return cnuasgpu_link_status(hd, p);
+		case CNUASGPU_IOC_LINK_SEND:
+			return cnuasgpu_link_send(hd, p);
+		default:
+			return cnuasgpu_link_recv(hd, p);
+		}
+	}
+
+	rc = cnuasgpu_dev_enter(hd);
+	if (rc)
+		return rc;
+
+	switch (cmd) {
+	case CNUASGPU_IOC_INFO:
+		rc = cnuasgpu_get_info(hd, p);
+		break;
+	case CNUASGPU_IOC_MEMCPY:
+		rc = cnuasgpu_memcpy(hd, p);
+		break;
+	default:
+		rc = -ENOTTY;
+		break;
+	}
+
+	cnuasgpu_dev_exit(hd);
+	return rc;
 }
 
 static int cnuasgpu_mmap(struct file *filp, struct vm_area_struct *vma)
@@ -897,15 +937,22 @@ static int cnuasgpu_mmap(struct file *filp, struct vm_area_struct *vma)
 	struct cnuasgpu_device *hd = fctx->hd;
 	unsigned long size = vma->vm_end - vma->vm_start;
 	unsigned long offset = vma->vm_pgoff << PAGE_SHIFT;
+	int rc;
 
 	if (offset + size > hd->bar1_size)
 		return -EINVAL;
 
+	rc = cnuasgpu_dev_enter(hd);
+	if (rc)
+		return rc;
+
 	vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
 
-	return io_remap_pfn_range(vma, vma->vm_start,
-				  (hd->bar1_phys + offset) >> PAGE_SHIFT,
-				  size, vma->vm_page_prot);
+	rc = io_remap_pfn_range(vma, vma->vm_start,
+				(hd->bar1_phys + offset) >> PAGE_SHIFT,
+				size, vma->vm_page_prot);
+	cnuasgpu_dev_exit(hd);
+	return rc;
 }
 
 static const struct file_operations cnuasgpu_fops = {
@@ -966,6 +1013,35 @@ static ssize_t link_rx_ready_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(link_rx_ready);
 
+/*
+ * Peer-memory capability, readable without opening the device. "1"
+ * means CNUASGPU_IOC_EXPORT_DMABUF is present and functional, so an
+ * RDMA consumer can expect ibv_reg_dmabuf_mr() on the resulting fd
+ * to work against a provider that supports it.
+ */
+static ssize_t peer_rdma_show(struct device *dev,
+			      struct device_attribute *attr, char *buf)
+{
+	return sprintf(buf, "%u\n", cnuasgpu_peer_rdma_supported() ? 1 : 0);
+}
+static DEVICE_ATTR_RO(peer_rdma);
+
+static ssize_t export_align_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	return sprintf(buf, "%lu\n", PAGE_SIZE);
+}
+static DEVICE_ATTR_RO(export_align);
+
+static ssize_t exports_show(struct device *dev,
+			    struct device_attribute *attr, char *buf)
+{
+	struct cnuasgpu_device *hd = dev_get_drvdata(dev);
+
+	return sprintf(buf, "%d\n", atomic_read(&hd->export_count));
+}
+static DEVICE_ATTR_RO(exports);
+
 static struct attribute *cnuasgpu_attrs[] = {
 	&dev_attr_gpu_id.attr,
 	&dev_attr_sm_count.attr,
@@ -973,6 +1049,9 @@ static struct attribute *cnuasgpu_attrs[] = {
 	&dev_attr_devmem_used.attr,
 	&dev_attr_link_up.attr,
 	&dev_attr_link_rx_ready.attr,
+	&dev_attr_peer_rdma.attr,
+	&dev_attr_export_align.attr,
+	&dev_attr_exports.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(cnuasgpu);
@@ -1148,11 +1227,21 @@ static int cnuasgpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	int rc;
 	int minor;
 
-	hd = devm_kzalloc(&pdev->dev, sizeof(*hd), GFP_KERNEL);
+	hd = kzalloc(sizeof(*hd), GFP_KERNEL);
 	if (!hd)
 		return -ENOMEM;
 
-	hd->pdev = pdev;
+	/*
+	 * hd is refcounted rather than devm-allocated: a dma-buf
+	 * export outlives the driver bind, and everything it points
+	 * at -- BAR1's iomap, the claimed PCI regions, the pci_dev
+	 * itself -- has to outlive it too. All the matching puts live
+	 * in cnuasgpu_dev_release().
+	 */
+	kref_init(&hd->ref);
+	hd->pdev = pci_dev_get(pdev);
+	init_rwsem(&hd->removed_sem);
+	atomic_set(&hd->export_count, 0);
 	mutex_init(&hd->alloc_lock);
 	mutex_init(&hd->link_tx_lock);
 	mutex_init(&hd->link_rx_lock);
@@ -1164,18 +1253,19 @@ static int cnuasgpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 
 	rc = pcim_enable_device(pdev);
 	if (rc)
-		return rc;
+		goto err_put;
 
 	pci_set_master(pdev);
 
 	rc = pci_request_regions(pdev, CNUASGPU_DRV_NAME);
 	if (rc)
-		return rc;
+		goto err_put;
+	hd->regions_held = true;
 
 	hd->bar0 = pci_iomap(pdev, 0, 0);
 	if (!hd->bar0) {
 		rc = -EIO;
-		goto err_release;
+		goto err_put;
 	}
 
 	hd->bar1_phys = pci_resource_start(pdev, 1);
@@ -1183,12 +1273,12 @@ static int cnuasgpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	hd->bar1 = pci_iomap(pdev, 1, 0);
 	if (!hd->bar1) {
 		rc = -EIO;
-		goto err_unmap_bar0;
+		goto err_put;
 	}
 
 	if (hd->bar1_size < CNUASGPU_LINK_STAGING_BYTES) {
 		rc = -ENOMEM;
-		goto err_unmap_bar1;
+		goto err_put;
 	}
 	hd->link_rx_staging_off = hd->bar1_size - CNUASGPU_LINK_RX_STAGING_BYTES;
 	hd->link_tx_staging_off = hd->link_rx_staging_off -
@@ -1204,7 +1294,7 @@ static int cnuasgpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 
 	rc = pci_alloc_irq_vectors(pdev, 1, 1, PCI_IRQ_MSI | PCI_IRQ_INTX);
 	if (rc < 0)
-		goto err_unmap_bar1;
+		goto err_put;
 
 	hd->irq = pci_irq_vector(pdev, 0);
 	rc = request_irq(hd->irq, cnuasgpu_irq, 0, CNUASGPU_DRV_NAME, hd);
@@ -1237,11 +1327,12 @@ static int cnuasgpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	pci_set_drvdata(pdev, hd);
 
 	dev_info(&pdev->dev,
-		 "CnuasGPU %d: gpu_id=%u sm=%u lanes=%u devmem=%llu MiB\n",
+		 "CnuasGPU %d: gpu_id=%u sm=%u lanes=%u devmem=%llu MiB peer_rdma=%s\n",
 		 minor, cnuasgpu_read(hd, CNUASGPU_REG_GPU_ID),
 		 cnuasgpu_read(hd, CNUASGPU_REG_SM_COUNT),
 		 cnuasgpu_read(hd, CNUASGPU_REG_LANES_PER_SM),
-		 hd->bar1_size >> 20);
+		 hd->bar1_size >> 20,
+		 cnuasgpu_peer_rdma_supported() ? "dma-buf" : "no");
 
 	return 0;
 
@@ -1253,12 +1344,10 @@ err_free_irq:
 	free_irq(hd->irq, hd);
 err_free_vec:
 	pci_free_irq_vectors(pdev);
-err_unmap_bar1:
-	pci_iounmap(pdev, hd->bar1);
-err_unmap_bar0:
-	pci_iounmap(pdev, hd->bar0);
-err_release:
-	pci_release_regions(pdev);
+err_put:
+	/* Unmaps whichever BARs got mapped, releases the regions if
+	 * they were claimed, and frees hd. No export can exist yet. */
+	cnuasgpu_dev_put(hd);
 	return rc;
 }
 
@@ -1266,20 +1355,54 @@ static void cnuasgpu_remove(struct pci_dev *pdev)
 {
 	struct cnuasgpu_device *hd = pci_get_drvdata(pdev);
 	struct cnuasgpu_alloc_node *node, *tmp;
+	int exports;
+
+	/*
+	 * Close the door on new dma-buf work first. Anything already
+	 * inside an entry point holds removed_sem for read, so this
+	 * also waits for those to drain.
+	 */
+	down_write(&hd->removed_sem);
+	hd->removed = true;
+	up_write(&hd->removed_sem);
 
 	device_destroy(cnuasgpu_class, MKDEV(MAJOR(cnuasgpu_devt), hd->minor));
 	cdev_del(&hd->cdev);
 	ida_free(&cnuasgpu_minor_ida, hd->minor);
 	free_irq(hd->irq, hd);
 	pci_free_irq_vectors(pdev);
-	pci_iounmap(pdev, hd->bar1);
-	pci_iounmap(pdev, hd->bar0);
-	pci_release_regions(pdev);
 
+	/*
+	 * Drop the driver's reference to every allocation. Ranges that
+	 * still have exports survive here and are reclaimed by the
+	 * last dma-buf release; the loop must therefore not assume it
+	 * frees anything.
+	 */
+	mutex_lock(&hd->alloc_lock);
 	list_for_each_entry_safe(node, tmp, &hd->allocs, node) {
-		list_del(&node->node);
-		kfree(node);
+		if (node->owner_gone)
+			continue;
+		list_del_init(&node->fnode);
+		node->owner_gone = true;
+		cnuasgpu_alloc_put_locked(node);
 	}
+	mutex_unlock(&hd->alloc_lock);
+
+	exports = atomic_read(&hd->export_count);
+	if (exports)
+		dev_warn(&pdev->dev,
+			 "removing with %d live dma-buf export(s); BAR1 mapping is held until they close\n",
+			 exports);
+
+	pci_set_drvdata(pdev, NULL);
+
+	/*
+	 * Releases BAR0/BAR1 and the PCI regions once the last export
+	 * has gone. Deferring rather than unmapping here is what stops
+	 * an importer's established iomem mapping from pointing into
+	 * torn-down page tables or a BAR another driver has claimed.
+	 */
+	cnuasgpu_dev_put(hd);
 }
 
 static struct pci_driver cnuasgpu_pci_driver = {
