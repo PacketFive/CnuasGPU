@@ -13,7 +13,8 @@ PREFIX  ?= /usr/local
 LIBDIR  ?= $(PREFIX)/lib
 INCDIR  ?= $(PREFIX)/include/cnuas
 
-SRCS := cnuasdev.c cnuasdev_host.c cnuasdev_link.c cnuaslink_frame.c
+SRCS := cnuasdev.c cnuasdev_host.c cnuasdev_hostdev.c cnuasdev_link.c \
+        cnuaslink_frame.c
 OBJS := $(SRCS:.c=.o)
 
 all: $(SO_REAL) $(SO_NAME) $(SO_LINK)

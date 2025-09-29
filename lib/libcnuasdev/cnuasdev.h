@@ -39,6 +39,19 @@ typedef enum {
 	CNUASDEV_ERR_TIMEDOUT    = -8,
 	CNUASDEV_ERR_MSGSIZE     = -9,
 	CNUASDEV_ERR_NOTCONN     = -10,
+	/*
+	 * Added for the host character-device backend. A pinned
+	 * allocation refused by the configured ceiling is not the same
+	 * condition as a machine out of memory, and a caller has to be
+	 * able to tell them apart to decide whether retrying smaller is
+	 * worth anything. Appended rather than inserted: the numeric
+	 * values above are compiled into consumers.
+	 */
+	CNUASDEV_ERR_QUOTA       = -11,
+	CNUASDEV_ERR_BUSY        = -12,
+	CNUASDEV_ERR_CANCELED    = -13,
+	CNUASDEV_ERR_FAULT       = -14,
+	CNUASDEV_ERR_RANGE       = -15,
 } cnuasdev_status_t;
 
 typedef enum {
@@ -80,6 +93,169 @@ cnuasdev_status_t  cnuasdev_mmap(cnuasdev_device_t *dev,
                      size_t size,
                      void **out);
 cnuasdev_status_t  cnuasdev_munmap(void *addr, size_t size);
+
+/* ------------------------------------------------------------------ *
+ * Backends
+ *
+ * Three device backends exist and all three are supported:
+ *
+ *   CNUASDEV_BACKEND_HOST_ARENA  in-process memory, no node, no kernel
+ *                                module. The Soft-GPU form.
+ *   CNUASDEV_BACKEND_PCI_CDEV    /dev/cnuasgpuN, served by cnuasgpu.ko
+ *                                against the emulated PCI function.
+ *   CNUASDEV_BACKEND_HOST_CDEV   /dev/cnuasgpu_hostN, served by
+ *                                cnuasgpu_host.ko from host pages with
+ *                                no PCI function.
+ *
+ * CNUAS_DEVICE_BACKEND selects one explicitly: `host`, `device` and
+ * `hostdev` respectively. Unset, the search order is PCI node, then
+ * host node, then the in-process arena, so a real emulated device is
+ * never passed over in favour of a host node.
+ * ------------------------------------------------------------------ */
+
+typedef enum {
+	CNUASDEV_BACKEND_HOST_ARENA = 0,
+	CNUASDEV_BACKEND_PCI_CDEV   = 1,
+	CNUASDEV_BACKEND_HOST_CDEV  = 2,
+} cnuasdev_backend_t;
+
+cnuasdev_backend_t cnuasdev_backend(const cnuasdev_device_t *dev);
+const char        *cnuasdev_backend_name(cnuasdev_backend_t backend);
+
+/* ------------------------------------------------------------------ *
+ * Capabilities
+ *
+ * Every bit is a feature the backend behind this handle will actually
+ * perform. A backend that does not implement a feature reports the bit
+ * clear and refuses the call with CNUASDEV_ERR_UNSUPPORTED; there is
+ * no silent substitution.
+ * ------------------------------------------------------------------ */
+
+/* mmap hands back the same memory the copy calls touch. */
+#define CNUASDEV_CAP_ZEROCOPY (1u << 0)
+/* cnuasdev_alloc_flags accepts CNUASDEV_ALLOC_F_PINNED. */
+#define CNUASDEV_CAP_PINNED   (1u << 1)
+/* cnuasdev_export_dmabuf works on pinned allocations. */
+#define CNUASDEV_CAP_DMABUF   (1u << 2)
+/* The cnuasdev_async_* family works. */
+#define CNUASDEV_CAP_ASYNC    (1u << 3)
+
+struct cnuasdev_caps {
+	uint32_t caps;         /* CNUASDEV_CAP_*                       */
+	uint32_t queue_depth;  /* operations outstanding, 0 if no async */
+	uint32_t batch_max;    /* operations per submit, 0 if no async  */
+	uint32_t reserved0;
+	uint64_t devmem_size;
+	uint64_t pinned_max;   /* ceiling on pinned bytes, 0 if none    */
+	uint64_t pinned_used;
+	uint64_t alloc_align;
+};
+
+cnuasdev_status_t  cnuasdev_query_caps(cnuasdev_device_t *dev,
+                       struct cnuasdev_caps *out);
+
+/*
+ * Pinned allocation. The pages behind the range are committed now and
+ * held for its lifetime, which is what a stable mapping or a dma-buf
+ * importer needs; an ordinary allocation is populated when it is first
+ * touched. Refused with CNUASDEV_ERR_QUOTA when the backend's
+ * configured pinned ceiling would be exceeded, which is deliberately
+ * distinct from CNUASDEV_ERR_NOMEM.
+ */
+#define CNUASDEV_ALLOC_F_PINNED (1u << 0)
+
+cnuasdev_status_t  cnuasdev_alloc_flags(cnuasdev_device_t *dev, size_t size,
+                       uint32_t flags, uint64_t *dev_offset);
+
+/*
+ * Export a page-aligned subrange as a dma-buf descriptor.
+ *
+ * This, not mmap, is the cross-process sharing mechanism: mmap is
+ * zero-copy into one process, whereas the descriptor returned here can
+ * be sent over a unix socket and imported by another process or by a
+ * kernel subsystem. The descriptor is independent of @dev: closing the
+ * device handle leaves it, and the memory behind it, valid until the
+ * last reference to the descriptor goes away.
+ */
+#define CNUASDEV_EXPORT_F_RDONLY  (1u << 0)
+#define CNUASDEV_EXPORT_F_CLOEXEC (1u << 1)
+
+cnuasdev_status_t  cnuasdev_export_dmabuf(cnuasdev_device_t *dev,
+                       uint64_t dev_offset, size_t size, uint32_t flags,
+                       int *out_fd);
+
+/* ------------------------------------------------------------------ *
+ * Batched asynchronous operations
+ *
+ * Operations submitted on one handle execute in submission order, and
+ * each produces exactly one completion carrying its sequence number,
+ * the caller's cookie and a result. Submission stops at the first
+ * operation it cannot take and reports how many it took, so a caller
+ * that ignores *accepted loses work rather than having it silently
+ * executed later.
+ *
+ * There is no synchronous fallback. A backend without
+ * CNUASDEV_CAP_ASYNC refuses these calls with
+ * CNUASDEV_ERR_UNSUPPORTED, and the caller uses cnuasdev_memcpy.
+ * ------------------------------------------------------------------ */
+
+typedef enum {
+	CNUASDEV_OP_COPY_H2D = 1,  /* src is a host pointer            */
+	CNUASDEV_OP_COPY_D2H = 2,  /* src is a host pointer            */
+	CNUASDEV_OP_COPY_D2D = 3,  /* src is a device offset           */
+	CNUASDEV_OP_FILL     = 4,  /* src is a byte value, 0..255      */
+	CNUASDEV_OP_BARRIER  = 5,  /* completes after everything prior */
+	CNUASDEV_OP_NOP      = 6,
+} cnuasdev_op_kind_t;
+
+struct cnuasdev_op {
+	uint32_t opcode;      /* cnuasdev_op_kind_t                    */
+	uint32_t flags;       /* must be zero                          */
+	uint64_t dev_offset;  /* destination device offset             */
+	uint64_t src;         /* see the opcode comments above         */
+	uint64_t size;        /* bytes; zero for BARRIER and NOP       */
+	uint64_t user_data;   /* echoed back in the completion         */
+};
+
+struct cnuasdev_completion {
+	uint64_t seq;
+	uint64_t user_data;
+	int32_t  result;      /* 0, or a negative cnuasdev_status_t    */
+	uint32_t opcode;
+};
+
+cnuasdev_status_t  cnuasdev_async_submit(cnuasdev_device_t *dev,
+                       const struct cnuasdev_op *ops, size_t count,
+                       size_t *accepted, uint64_t *first_seq);
+
+/* Non-blocking reap. Returns CNUASDEV_OK with *count == 0 when nothing
+ * is ready. */
+cnuasdev_status_t  cnuasdev_async_poll(cnuasdev_device_t *dev,
+                       struct cnuasdev_completion *out, size_t cap,
+                       size_t *count);
+
+/*
+ * Reap, waiting for at least @min_count completions. timeout_ms below
+ * zero waits without limit; zero returns CNUASDEV_ERR_AGAIN rather than
+ * sleeping; a positive value returns CNUASDEV_ERR_TIMEDOUT on expiry.
+ * On either of those the completions stay queued and are not lost.
+ */
+cnuasdev_status_t  cnuasdev_async_wait(cnuasdev_device_t *dev,
+                       struct cnuasdev_completion *out, size_t cap,
+                       size_t min_count, int timeout_ms, size_t *count);
+
+/*
+ * Submit a barrier and wait for it, discarding the completions it
+ * drains. Returns the first failing result among them, so a caller that
+ * only wants "did all my work succeed" does not have to reap by hand.
+ */
+cnuasdev_status_t  cnuasdev_synchronize(cnuasdev_device_t *dev,
+                       int timeout_ms);
+
+/* A descriptor that becomes readable when a completion is ready, for a
+ * caller running its own event loop. Negative when the backend has no
+ * such descriptor. */
+int                cnuasdev_async_fd(cnuasdev_device_t *dev);
 
 /* ------------------------------------------------------------------ *
  * CnuasLink transport
