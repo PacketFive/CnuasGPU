@@ -250,3 +250,123 @@ cnuasdev_status_t cnuasdev_hostdev_query_info(cnuasdev_device_t *dev,
 	return CNUASDEV_OK;
 }
 
+cnuasdev_status_t cnuasdev_hostdev_alloc(cnuasdev_device_t *dev, size_t size,
+                                         uint64_t *dev_offset)
+{
+	struct cnuasgpu_alloc a;
+
+	memset(&a, 0, sizeof(a));
+	a.size = size;
+	if (cnuasdev_sys()->ioctl(dev->fd, CNUASGPU_IOC_ALLOC, &a) < 0)
+		return cnuasdev_errno_to_status(errno);
+	*dev_offset = a.dev_offset;
+	return CNUASDEV_OK;
+}
+
+cnuasdev_status_t cnuasdev_hostdev_alloc_flags(cnuasdev_device_t *dev,
+                                               size_t size, uint32_t flags,
+                                               uint64_t *dev_offset)
+{
+	struct cnuasgpu_host_alloc a;
+
+	if (flags & ~(uint32_t)CNUASDEV_ALLOC_F_PINNED)
+		return CNUASDEV_ERR_INVAL;
+	if ((flags & CNUASDEV_ALLOC_F_PINNED) &&
+	    !(dev->caps.caps & CNUASDEV_CAP_PINNED))
+		return CNUASDEV_ERR_UNSUPPORTED;
+
+	memset(&a, 0, sizeof(a));
+	a.abi_version = CNUASGPU_HOST_ALLOC_ABI_VERSION;
+	a.flags = (flags & CNUASDEV_ALLOC_F_PINNED) ?
+	          CNUASGPU_HOST_ALLOC_F_PINNED : 0;
+	a.size = size;
+	if (cnuasdev_sys()->ioctl(dev->fd, CNUASGPU_HOST_IOC_ALLOC, &a) < 0)
+		return cnuasdev_errno_to_status(errno);
+	*dev_offset = a.dev_offset;
+	return CNUASDEV_OK;
+}
+
+cnuasdev_status_t cnuasdev_hostdev_free(cnuasdev_device_t *dev,
+                                        uint64_t dev_offset)
+{
+	uint64_t off = dev_offset;
+
+	if (cnuasdev_sys()->ioctl(dev->fd, CNUASGPU_IOC_FREE, &off) < 0)
+		return cnuasdev_errno_to_status(errno);
+	return CNUASDEV_OK;
+}
+
+cnuasdev_status_t cnuasdev_hostdev_memcpy(cnuasdev_device_t *dev,
+                                          uint64_t dev_offset, void *host_ptr,
+                                          size_t size,
+                                          cnuasdev_memcpy_kind_t kind)
+{
+	struct cnuasgpu_memcpy m;
+
+	memset(&m, 0, sizeof(m));
+	m.dev_offset = dev_offset;
+	m.user_ptr   = (uint64_t)(uintptr_t)host_ptr;
+	m.size       = size;
+	m.direction  = (uint32_t)kind;
+	if (cnuasdev_sys()->ioctl(dev->fd, CNUASGPU_IOC_MEMCPY, &m) < 0)
+		return cnuasdev_errno_to_status(errno);
+	return CNUASDEV_OK;
+}
+
+cnuasdev_status_t cnuasdev_hostdev_mmap(cnuasdev_device_t *dev,
+                                        uint64_t dev_offset, size_t size,
+                                        void **out)
+{
+	void *p;
+
+	if (!(dev->caps.caps & CNUASDEV_CAP_ZEROCOPY))
+		return CNUASDEV_ERR_UNSUPPORTED;
+
+	p = cnuasdev_sys()->mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED,
+	                         dev->fd, (off_t)dev_offset);
+	if (p == MAP_FAILED)
+		return cnuasdev_errno_to_status(errno);
+	*out = p;
+	return CNUASDEV_OK;
+}
+
+cnuasdev_status_t cnuasdev_hostdev_export(cnuasdev_device_t *dev,
+                                          uint64_t dev_offset, size_t size,
+                                          uint32_t flags, int *out_fd)
+{
+	struct cnuasgpu_export_dmabuf e;
+
+	if (!(dev->caps.caps & CNUASDEV_CAP_DMABUF))
+		return CNUASDEV_ERR_UNSUPPORTED;
+	if (flags & ~(uint32_t)(CNUASDEV_EXPORT_F_RDONLY |
+	                        CNUASDEV_EXPORT_F_CLOEXEC))
+		return CNUASDEV_ERR_INVAL;
+
+	memset(&e, 0, sizeof(e));
+	e.abi_version = CNUASGPU_EXPORT_ABI_VERSION;
+	if (flags & CNUASDEV_EXPORT_F_RDONLY)
+		e.flags |= CNUASGPU_EXPORT_F_RDONLY;
+	if (flags & CNUASDEV_EXPORT_F_CLOEXEC)
+		e.flags |= CNUASGPU_EXPORT_F_CLOEXEC;
+	e.dev_offset = dev_offset;
+	e.size = size;
+	e.fd = -1;
+
+	if (cnuasdev_sys()->ioctl(dev->fd, CNUASGPU_IOC_EXPORT_DMABUF, &e) < 0)
+		return cnuasdev_errno_to_status(errno);
+	if (e.fd < 0)
+		return CNUASDEV_ERR_IO;
+	*out_fd = e.fd;
+	return CNUASDEV_OK;
+}
+
+/* ---- Asynchronous submission ----------------------------------------- */
+
+/*
+ * The public struct cnuasdev_op and the kernel's struct
+ * cnuasgpu_host_op have the same fields in the same order, but they are
+ * translated field by field rather than cast. A cast would make the
+ * library's ABI and the kernel's the same object, so neither could
+ * change without breaking the other, and the ABI test would have
+ * nothing left to check.
+ */
