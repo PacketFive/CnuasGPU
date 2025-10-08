@@ -370,3 +370,176 @@ cnuasdev_status_t cnuasdev_hostdev_export(cnuasdev_device_t *dev,
  * change without breaking the other, and the ABI test would have
  * nothing left to check.
  */
+cnuasdev_status_t cnuasdev_hostdev_submit(cnuasdev_device_t *dev,
+                                          const struct cnuasdev_op *ops,
+                                          size_t count, size_t *accepted,
+                                          uint64_t *first_seq)
+{
+	struct cnuasgpu_host_op *kops;
+	struct cnuasgpu_host_submit s;
+	cnuasdev_status_t st;
+
+	if (!(dev->caps.caps & CNUASDEV_CAP_ASYNC))
+		return CNUASDEV_ERR_UNSUPPORTED;
+	if (count == 0 || count > 0xffffffffu)
+		return CNUASDEV_ERR_INVAL;
+	if (dev->caps.batch_max && count > dev->caps.batch_max)
+		return CNUASDEV_ERR_INVAL;
+
+	kops = calloc(count, sizeof(*kops));
+	if (!kops)
+		return CNUASDEV_ERR_NOMEM;
+
+	for (size_t i = 0; i < count; i++) {
+		kops[i].opcode     = ops[i].opcode;
+		kops[i].flags      = ops[i].flags;
+		kops[i].dev_offset = ops[i].dev_offset;
+		kops[i].src        = ops[i].src;
+		kops[i].size       = ops[i].size;
+		kops[i].user_data  = ops[i].user_data;
+	}
+
+	memset(&s, 0, sizeof(s));
+	s.abi_version = CNUASGPU_HOST_ASYNC_ABI_VERSION;
+	s.count = (uint32_t)count;
+	s.ops = (uint64_t)(uintptr_t)kops;
+
+	if (cnuasdev_sys()->ioctl(dev->fd, CNUASGPU_HOST_IOC_SUBMIT, &s) < 0) {
+		st = cnuasdev_errno_to_status(errno);
+		free(kops);
+		return st;
+	}
+	free(kops);
+
+	if (accepted)
+		*accepted = s.accepted;
+	if (first_seq)
+		*first_seq = s.first_seq;
+	return CNUASDEV_OK;
+}
+
+static cnuasdev_status_t hostdev_reap(cnuasdev_device_t *dev,
+                                      struct cnuasdev_completion *out,
+                                      size_t cap, size_t min_count,
+                                      int timeout_ms, size_t *count)
+{
+	struct cnuasgpu_host_completion *kc;
+	struct cnuasgpu_host_wait w;
+	cnuasdev_status_t st;
+
+	if (!(dev->caps.caps & CNUASDEV_CAP_ASYNC))
+		return CNUASDEV_ERR_UNSUPPORTED;
+	if (!out || cap == 0 || cap > 0xffffffffu || min_count > cap)
+		return CNUASDEV_ERR_INVAL;
+
+	kc = calloc(cap, sizeof(*kc));
+	if (!kc)
+		return CNUASDEV_ERR_NOMEM;
+
+	memset(&w, 0, sizeof(w));
+	w.abi_version = CNUASGPU_HOST_ASYNC_ABI_VERSION;
+	w.count = (uint32_t)cap;
+	w.min_count = (uint32_t)min_count;
+	w.entries = (uint64_t)(uintptr_t)kc;
+	w.timeout_ms = timeout_ms;
+
+	if (cnuasdev_sys()->ioctl(dev->fd, CNUASGPU_HOST_IOC_WAIT, &w) < 0) {
+		st = cnuasdev_errno_to_status(errno);
+		free(kc);
+		return st;
+	}
+
+	for (uint32_t i = 0; i < w.count; i++) {
+		out[i].seq       = kc[i].seq;
+		out[i].user_data = kc[i].user_data;
+		out[i].opcode    = kc[i].opcode;
+		/* The kernel reports a negative errno; the caller of this
+		 * library deals in cnuasdev_status_t and should not have
+		 * to know both vocabularies. */
+		out[i].result    = kc[i].result ?
+		                   (int32_t)cnuasdev_errno_to_status(-kc[i].result) :
+		                   0;
+	}
+	*count = w.count;
+	free(kc);
+	return CNUASDEV_OK;
+}
+
+cnuasdev_status_t cnuasdev_hostdev_poll(cnuasdev_device_t *dev,
+                                        struct cnuasdev_completion *out,
+                                        size_t cap, size_t *count)
+{
+	return hostdev_reap(dev, out, cap, 0, 0, count);
+}
+
+cnuasdev_status_t cnuasdev_hostdev_wait(cnuasdev_device_t *dev,
+                                        struct cnuasdev_completion *out,
+                                        size_t cap, size_t min_count,
+                                        int timeout_ms, size_t *count)
+{
+	return hostdev_reap(dev, out, cap, min_count, timeout_ms, count);
+}
+
+/*
+ * Barrier, then drain until the barrier's own completion is seen.
+ *
+ * The completions drained on the way are discarded, which is why this
+ * reports the first failing result among them rather than dropping it:
+ * a caller that only wants "did everything I submitted succeed" would
+ * otherwise have no way to find out, and a caller that wants the
+ * individual results reaps them itself instead of calling this.
+ */
+cnuasdev_status_t cnuasdev_hostdev_synchronize(cnuasdev_device_t *dev,
+                                               int timeout_ms)
+{
+	struct cnuasdev_completion batch[16];
+	struct cnuasdev_op barrier;
+	cnuasdev_status_t st;
+	cnuasdev_status_t first_error = CNUASDEV_OK;
+	uint64_t barrier_seq = 0;
+	size_t accepted = 0;
+
+	if (!(dev->caps.caps & CNUASDEV_CAP_ASYNC))
+		return CNUASDEV_ERR_UNSUPPORTED;
+
+	memset(&barrier, 0, sizeof(barrier));
+	barrier.opcode = CNUASDEV_OP_BARRIER;
+
+	st = cnuasdev_hostdev_submit(dev, &barrier, 1, &accepted, &barrier_seq);
+	if (st != CNUASDEV_OK)
+		return st;
+	if (accepted != 1)
+		return CNUASDEV_ERR_AGAIN;
+
+	for (;;) {
+		size_t n = 0;
+
+		st = hostdev_reap(dev, batch,
+		                  sizeof(batch) / sizeof(batch[0]), 1,
+		                  timeout_ms, &n);
+		if (st != CNUASDEV_OK)
+			return st;
+
+		for (size_t i = 0; i < n; i++) {
+			if (batch[i].result != 0 && first_error == CNUASDEV_OK)
+				first_error =
+					(cnuasdev_status_t)batch[i].result;
+			if (batch[i].seq == barrier_seq)
+				return first_error;
+		}
+		/* A reap that satisfied min_count but did not contain the
+		 * barrier means more completions are still queued ahead
+		 * of it, so go round again. n == 0 cannot happen with
+		 * min_count of 1 unless nothing is in flight, which
+		 * cannot be true while the barrier is outstanding. */
+		if (n == 0)
+			return CNUASDEV_ERR_IO;
+	}
+}
+
+int cnuasdev_hostdev_async_fd(cnuasdev_device_t *dev)
+{
+	if (!(dev->caps.caps & CNUASDEV_CAP_ASYNC))
+		return -1;
+	return dev->fd;
+}
