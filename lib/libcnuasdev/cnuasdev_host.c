@@ -4,9 +4,13 @@
  *
  * Serves the device surface from ordinary process memory, so that the
  * runtime works with no /dev/cnuasgpuN, no kernel module and no guest.
- * Chosen automatically when no character device node is present, forced
- * either way with CNUAS_DEVICE_BACKEND=host or =device, and sized with
+ * Chosen automatically when no character device node of either kind is
+ * present, forced with CNUAS_DEVICE_BACKEND=host, and sized with
  * CNUAS_HOST_ARENA_MB (default 512, maximum 1048576).
+ *
+ * This file also owns backend selection for all three backends, because
+ * the decision has to be made in exactly one place: see
+ * cnuasdev_selected_backend() below.
  *
  * This exists because the arithmetic was already free of the device: the
  * compute backends operate on plain float pointers and are tested without
@@ -148,18 +152,22 @@ int cnuasdev_host_owns(const void *addr)
 	return owned;
 }
 
-/* True when at least one character device node is present. Presence is
- * what the automatic selection below keys on, rather than a successful
- * open, so that a node which exists but cannot be opened reports the
- * permission error it should rather than being silently bypassed. */
+/* True when at least one emulated-PCI character device node is present.
+ * Presence is what the automatic selection below keys on, rather than a
+ * successful open, so that a node which exists but cannot be opened
+ * reports the permission error it should rather than being silently
+ * bypassed. */
 static int device_node_present(void)
 {
 	for (int i = 0; i < CNUASGPU_MAX_DEVICES; i++) {
 		char path[64];
-		struct stat st;
 
 		snprintf(path, sizeof(path), "/dev/cnuasgpu%d", i);
-		if (stat(path, &st) == 0)
+		/* Through the syscall table so that the precedence rule
+		 * below -- an emulated device is never passed over for a
+		 * host node -- is testable without either node existing
+		 * on the build machine. */
+		if (cnuasdev_sys()->exists(path))
 			return 1;
 	}
 	return 0;
@@ -168,10 +176,21 @@ static int device_node_present(void)
 /*
  * Backend selection.
  *
- *   host    always the in-process arena
- *   device  always the character device, and never fall back
- *   unset   automatic: the character device when a node is present,
- *           otherwise the in-process arena
+ *   host     always the in-process arena
+ *   device   always the emulated-PCI character device, /dev/cnuasgpuN,
+ *            and never fall back
+ *   hostdev  always the host character device, /dev/cnuasgpu_hostN,
+ *            and never fall back
+ *   unset    automatic: /dev/cnuasgpuN if a node is present, else
+ *            /dev/cnuasgpu_hostN if one is present, else the
+ *            in-process arena
+ *
+ * The order of the automatic case is deliberate and is the reason it
+ * can be left automatic at all: a host node is never chosen in
+ * preference to an emulated device. A machine that has both is a
+ * machine running a real CnuasGPU function with the host module also
+ * loaded, and picking the software one there would silently take a
+ * consumer off the device it asked for.
  *
  * The automatic case is not a convenience. An embedding application does
  * not necessarily forward the environment to the process that ends up
@@ -184,44 +203,67 @@ static int device_node_present(void)
  * with no kernel module.
  *
  * Automatic selection cannot mask a missing module inside a guest,
- * because there the node exists and is therefore chosen. `device` is
- * kept so that a caller which requires the real device can refuse the
- * substitution rather than silently receive a host arena.
+ * because there the node exists and is therefore chosen. `device` and
+ * `hostdev` are kept so that a caller which requires one specific
+ * backend can refuse a substitution rather than silently receive
+ * another.
  */
-int cnuasdev_host_enabled(void)
+cnuasdev_backend_t cnuasdev_selected_backend(void)
 {
 	const char *v = getenv("CNUAS_DEVICE_BACKEND");
 
 	if (v && *v) {
 		if (strcmp(v, "host") == 0)
-			return 1;
+			return CNUASDEV_BACKEND_HOST_ARENA;
 		if (strcmp(v, "device") == 0)
-			return 0;
-		/* A value that is neither is far more likely to be a typo
-		 * than an intention, and silently treating it as "decide for
-		 * me" would hide the typo behind behaviour that usually
-		 * happens to be right. Say so, once. */
+			return CNUASDEV_BACKEND_PCI_CDEV;
+		if (strcmp(v, "hostdev") == 0)
+			return CNUASDEV_BACKEND_HOST_CDEV;
+		/* A value that is none of those is far more likely to be a
+		 * typo than an intention, and silently treating it as
+		 * "decide for me" would hide the typo behind behaviour
+		 * that usually happens to be right. Say so, once. */
 		if (!g_bad_value_notice_done) {
 			g_bad_value_notice_done = 1;
 			fprintf(stderr,
 				"cnuasdev: ignoring CNUAS_DEVICE_BACKEND='%s', "
-				"expected 'host' or 'device'\n", v);
+				"expected 'host', 'device' or 'hostdev'\n", v);
 		}
 	}
 
 	if (device_node_present())
-		return 0;
+		return CNUASDEV_BACKEND_PCI_CDEV;
+
+	if (cnuasdev_hostdev_node_present()) {
+		if (!g_auto_notice_done) {
+			g_auto_notice_done = 1;
+			fprintf(stderr,
+				"cnuasdev: no /dev/cnuasgpuN present, using the "
+				"host character device (set "
+				"CNUAS_DEVICE_BACKEND=device to require the "
+				"emulated device)\n");
+		}
+		return CNUASDEV_BACKEND_HOST_CDEV;
+	}
 
 	/* Say so once. A caller that believed it was driving a real device
 	 * should be able to find out from the log that it was not. */
 	if (!g_auto_notice_done) {
 		g_auto_notice_done = 1;
 		fprintf(stderr,
-			"cnuasdev: no /dev/cnuasgpuN present, using the host "
-			"arena (set CNUAS_DEVICE_BACKEND=device to require "
-			"the character device)\n");
+			"cnuasdev: no /dev/cnuasgpuN or /dev/cnuasgpu_hostN "
+			"present, using the host arena (set "
+			"CNUAS_DEVICE_BACKEND=device to require the "
+			"character device)\n");
 	}
-	return 1;
+	return CNUASDEV_BACKEND_HOST_ARENA;
+}
+
+/* Retained for the tests and callers that only ask the yes/no
+ * question. */
+int cnuasdev_host_enabled(void)
+{
+	return cnuasdev_selected_backend() == CNUASDEV_BACKEND_HOST_ARENA;
 }
 
 static size_t host_arena_bytes(void)
@@ -276,6 +318,7 @@ cnuasdev_status_t cnuasdev_host_open(int index, cnuasdev_device_t **out)
 
 	dev->fd = -1;
 	dev->index = index;
+	dev->backend = CNUASDEV_BACKEND_HOST_ARENA;
 	snprintf(dev->path, sizeof(dev->path), "host");
 	dev->host_arena = p;
 	dev->host_arena_size = bytes;
