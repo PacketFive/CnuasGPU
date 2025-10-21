@@ -442,3 +442,177 @@ static int fake_ioctl(int fd, unsigned long request, void *arg)
 	}
 }
 
+static const struct cnuasdev_syscalls fake_syscalls = {
+	.open   = fake_open,
+	.close  = fake_close,
+	.ioctl  = fake_ioctl,
+	.mmap   = fake_mmap,
+	.munmap = fake_munmap,
+	.exists = fake_exists,
+};
+
+/* ---- Tests ----------------------------------------------------------- */
+
+static void test_backend_selection(void)
+{
+	fake_reset();
+
+	unsetenv("CNUAS_DEVICE_BACKEND");
+	fake.pci_node_present = 0;
+	fake.host_node_present = 0;
+	CHECK(cnuasdev_selected_backend() == CNUASDEV_BACKEND_HOST_ARENA,
+	      "with no node at all the in-process arena is chosen");
+
+	fake.host_node_present = 1;
+	CHECK(cnuasdev_selected_backend() == CNUASDEV_BACKEND_HOST_CDEV,
+	      "with only a host node the host character device is chosen");
+
+	fake.pci_node_present = 1;
+	CHECK(cnuasdev_selected_backend() == CNUASDEV_BACKEND_PCI_CDEV,
+	      "an emulated device is never passed over for a host node");
+
+	setenv("CNUAS_DEVICE_BACKEND", "host", 1);
+	CHECK(cnuasdev_selected_backend() == CNUASDEV_BACKEND_HOST_ARENA,
+	      "host forces the in-process arena even with both nodes present");
+
+	setenv("CNUAS_DEVICE_BACKEND", "hostdev", 1);
+	CHECK(cnuasdev_selected_backend() == CNUASDEV_BACKEND_HOST_CDEV,
+	      "hostdev forces the host character device");
+
+	setenv("CNUAS_DEVICE_BACKEND", "device", 1);
+	CHECK(cnuasdev_selected_backend() == CNUASDEV_BACKEND_PCI_CDEV,
+	      "device forces the emulated character device");
+
+	setenv("CNUAS_DEVICE_BACKEND", "nonsense", 1);
+	fake.pci_node_present = 0;
+	CHECK(cnuasdev_selected_backend() == CNUASDEV_BACKEND_HOST_CDEV,
+	      "an unrecognised value falls back to the automatic order");
+
+	CHECK(strcmp(cnuasdev_backend_name(CNUASDEV_BACKEND_HOST_ARENA),
+	             "host") == 0, "backend name: host");
+	CHECK(strcmp(cnuasdev_backend_name(CNUASDEV_BACKEND_PCI_CDEV),
+	             "device") == 0, "backend name: device");
+	CHECK(strcmp(cnuasdev_backend_name(CNUASDEV_BACKEND_HOST_CDEV),
+	             "hostdev") == 0, "backend name: hostdev");
+
+	setenv("CNUAS_DEVICE_BACKEND", "hostdev", 1);
+}
+
+static cnuasdev_device_t *open_fake(void)
+{
+	cnuasdev_device_t *dev = NULL;
+
+	if (cnuasdev_open(0, &dev) != CNUASDEV_OK)
+		return NULL;
+	return dev;
+}
+
+static void test_open_and_caps(void)
+{
+	cnuasdev_device_t *dev;
+	struct cnuasdev_caps caps;
+
+	fake_reset();
+	setenv("CNUAS_DEVICE_BACKEND", "hostdev", 1);
+
+	CHECK(cnuasdev_get_device_count() >= 1,
+	      "the host character device is enumerated");
+
+	dev = open_fake();
+	CHECK(dev != NULL, "the host character device opens");
+	if (!dev)
+		return;
+
+	CHECK(cnuasdev_backend(dev) == CNUASDEV_BACKEND_HOST_CDEV,
+	      "the handle reports the backend it came from");
+	CHECK(cnuasdev_query_caps(dev, &caps) == CNUASDEV_OK,
+	      "capabilities are readable");
+	CHECK(caps.caps == (CNUASDEV_CAP_ZEROCOPY | CNUASDEV_CAP_PINNED |
+	                    CNUASDEV_CAP_DMABUF | CNUASDEV_CAP_ASYNC),
+	      "every capability the driver reported survives translation");
+	CHECK(caps.devmem_size == FAKE_ARENA, "arena size is reported");
+	CHECK(caps.queue_depth == fake.queue_depth, "queue depth is reported");
+	CHECK(caps.batch_max == fake.batch_max, "batch limit is reported");
+	CHECK(caps.pinned_max == fake.pinned_max, "pinned ceiling is reported");
+	CHECK(caps.alloc_align == FAKE_PAGE, "allocation alignment is reported");
+	CHECK(cnuasdev_async_fd(dev) >= 0,
+	      "an async-capable handle offers a pollable descriptor");
+
+	cnuasdev_close(dev);
+	CHECK(fake.close_calls == 1, "closing the handle closes the node once");
+}
+
+static void test_open_rejects_a_foreign_node(void)
+{
+	cnuasdev_device_t *dev = NULL;
+
+	fake_reset();
+	/* A node that does not answer the host capability ioctl is not a
+	 * host node, and saying nothing would leave the caller with a
+	 * handle whose capabilities all read absent. */
+	fake.caps_answers = 0;
+	CHECK(cnuasdev_open(0, &dev) == CNUASDEV_ERR_UNSUPPORTED,
+	      "a node that does not answer the capability ioctl is refused");
+	CHECK(dev == NULL, "no handle is returned for a refused open");
+	CHECK(fake.close_calls == 1,
+	      "the descriptor is closed when the open is refused");
+}
+
+static void test_memory(void)
+{
+	cnuasdev_device_t *dev;
+	uint64_t plain = 0, pinned = 0, huge = 0;
+	unsigned char src[256], back[256];
+	void *mapped = NULL;
+
+	fake_reset();
+	dev = open_fake();
+	CHECK(dev != NULL, "handle for the memory tests");
+	if (!dev)
+		return;
+
+	CHECK(cnuasdev_alloc(dev, 1024, &plain) == CNUASDEV_OK,
+	      "an ordinary allocation succeeds");
+	CHECK(plain % FAKE_PAGE == 0, "allocations are page aligned");
+
+	CHECK(cnuasdev_alloc_flags(dev, 1024, CNUASDEV_ALLOC_F_PINNED,
+	                           &pinned) == CNUASDEV_OK,
+	      "a pinned allocation succeeds within the ceiling");
+	CHECK(pinned != plain, "a second allocation gets a distinct offset");
+
+	/* The ceiling is a configured policy limit, so it has to report
+	 * something a caller can tell apart from a machine out of memory. */
+	CHECK(cnuasdev_alloc_flags(dev, fake.pinned_max, CNUASDEV_ALLOC_F_PINNED,
+	                           &huge) == CNUASDEV_ERR_QUOTA,
+	      "exceeding the pinned ceiling reports quota, not out of memory");
+
+	CHECK(cnuasdev_alloc_flags(dev, 1024, 0x8, &huge) == CNUASDEV_ERR_INVAL,
+	      "an undefined allocation flag is refused by the library");
+
+	for (size_t i = 0; i < sizeof(src); i++)
+		src[i] = (unsigned char)(i * 7 + 1);
+	CHECK(cnuasdev_memcpy(dev, plain, src, sizeof(src),
+	                      CNUASDEV_MEMCPY_H2D) == CNUASDEV_OK,
+	      "host to device copy succeeds");
+	memset(back, 0, sizeof(back));
+	CHECK(cnuasdev_memcpy(dev, plain, back, sizeof(back),
+	                      CNUASDEV_MEMCPY_D2H) == CNUASDEV_OK,
+	      "device to host copy succeeds");
+	CHECK(memcmp(src, back, sizeof(src)) == 0,
+	      "the bytes survive the round trip");
+
+	CHECK(cnuasdev_mmap(dev, plain, FAKE_PAGE, &mapped) == CNUASDEV_OK &&
+	      mapped != NULL, "the arena maps");
+	CHECK(mapped && memcmp(mapped, src, sizeof(src)) == 0,
+	      "the mapping shows the bytes the copy wrote, with no copy");
+
+	fake.busy_offset = plain;
+	CHECK(cnuasdev_free(dev, plain) == CNUASDEV_ERR_BUSY,
+	      "freeing an exported allocation reports busy");
+	fake.busy_offset = UINT64_MAX;
+	CHECK(cnuasdev_free(dev, plain) == CNUASDEV_OK,
+	      "freeing an unexported allocation succeeds");
+
+	cnuasdev_close(dev);
+}
+
