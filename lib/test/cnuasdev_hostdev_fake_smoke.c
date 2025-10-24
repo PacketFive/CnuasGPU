@@ -616,3 +616,162 @@ static void test_memory(void)
 	cnuasdev_close(dev);
 }
 
+static void test_export(void)
+{
+	cnuasdev_device_t *dev;
+	uint64_t off = 0;
+	int fd = -1;
+
+	fake_reset();
+	dev = open_fake();
+	CHECK(dev != NULL, "handle for the export tests");
+	if (!dev)
+		return;
+
+	CHECK(cnuasdev_alloc_flags(dev, FAKE_PAGE, CNUASDEV_ALLOC_F_PINNED,
+	                           &off) == CNUASDEV_OK,
+	      "pinned allocation for export");
+	CHECK(cnuasdev_export_dmabuf(dev, off, FAKE_PAGE,
+	                             CNUASDEV_EXPORT_F_CLOEXEC,
+	                             &fd) == CNUASDEV_OK,
+	      "a pinned page-aligned window exports");
+	CHECK(fd >= 0, "the export hands back a descriptor");
+	if (fd >= 0)
+		close(fd);
+
+	CHECK(cnuasdev_export_dmabuf(dev, off, FAKE_PAGE - 1, 0, &fd) ==
+	      CNUASDEV_ERR_INVAL,
+	      "an unaligned export size is refused");
+	CHECK(cnuasdev_export_dmabuf(dev, off, FAKE_PAGE, 0x40, &fd) ==
+	      CNUASDEV_ERR_INVAL,
+	      "an undefined export flag is refused by the library");
+
+	cnuasdev_close(dev);
+
+	/* With the capability withdrawn the call has to refuse rather
+	 * than fall back to something that looks similar. */
+	fake_reset();
+	fake.caps &= ~(uint32_t)CNUASGPU_HOST_CAP_DMABUF;
+	dev = open_fake();
+	CHECK(dev != NULL, "handle with dma-buf disabled");
+	if (!dev)
+		return;
+	CHECK(cnuasdev_export_dmabuf(dev, 0, FAKE_PAGE, 0, &fd) ==
+	      CNUASDEV_ERR_UNSUPPORTED,
+	      "export is refused when the capability is absent");
+	cnuasdev_close(dev);
+}
+
+static void test_async(void)
+{
+	cnuasdev_device_t *dev;
+	struct cnuasdev_op ops[8];
+	struct cnuasdev_completion done[8];
+	uint64_t off = 0;
+	uint64_t first_seq = 0;
+	size_t accepted = 0;
+	size_t n = 0;
+	unsigned char src[128], back[128];
+
+	fake_reset();
+	dev = open_fake();
+	CHECK(dev != NULL, "handle for the async tests");
+	if (!dev)
+		return;
+
+	CHECK(cnuasdev_alloc(dev, 8192, &off) == CNUASDEV_OK,
+	      "allocation for the async tests");
+
+	for (size_t i = 0; i < sizeof(src); i++)
+		src[i] = (unsigned char)(i ^ 0x5a);
+
+	memset(ops, 0, sizeof(ops));
+	ops[0].opcode = CNUASDEV_OP_FILL;
+	ops[0].dev_offset = off;
+	ops[0].src = 0xcc;
+	ops[0].size = 256;
+	ops[0].user_data = 0x11;
+	ops[1].opcode = CNUASDEV_OP_COPY_H2D;
+	ops[1].dev_offset = off;
+	ops[1].src = (uint64_t)(uintptr_t)src;
+	ops[1].size = sizeof(src);
+	ops[1].user_data = 0x22;
+	ops[2].opcode = CNUASDEV_OP_COPY_D2D;
+	ops[2].dev_offset = off + 4096;
+	ops[2].src = off;
+	ops[2].size = sizeof(src);
+	ops[2].user_data = 0x33;
+	ops[3].opcode = CNUASDEV_OP_BARRIER;
+	ops[3].user_data = 0x44;
+
+	CHECK(cnuasdev_async_submit(dev, ops, 4, &accepted, &first_seq) ==
+	      CNUASDEV_OK, "a four-operation batch submits");
+	CHECK(accepted == 4, "all four operations are accepted");
+	CHECK(first_seq == 0, "the first sequence number is zero");
+
+	CHECK(cnuasdev_async_wait(dev, done, 8, 4, 1000, &n) == CNUASDEV_OK,
+	      "waiting for four completions succeeds");
+	CHECK(n == 4, "four completions are reaped");
+	CHECK(n == 4 && done[0].seq == 0 && done[1].seq == 1 &&
+	      done[2].seq == 2 && done[3].seq == 3,
+	      "completions arrive in submission order");
+	CHECK(n == 4 && done[0].user_data == 0x11 && done[3].user_data == 0x44,
+	      "each completion carries its own cookie");
+	CHECK(n == 4 && done[0].result == 0 && done[1].result == 0 &&
+	      done[2].result == 0 && done[3].result == 0,
+	      "every operation reports success");
+	CHECK(n == 4 && done[3].opcode == (uint32_t)CNUASDEV_OP_BARRIER,
+	      "the completion carries the opcode it came from");
+
+	memset(back, 0, sizeof(back));
+	CHECK(cnuasdev_memcpy(dev, off + 4096, back, sizeof(back),
+	                      CNUASDEV_MEMCPY_D2H) == CNUASDEV_OK &&
+	      memcmp(back, src, sizeof(src)) == 0,
+	      "the batch ran in order: the fill, then the copy, then the "
+	      "device copy of the result");
+
+	/* An empty reap has to be a success with nothing in it, not an
+	 * error: a caller polling an idle queue is not in trouble. */
+	CHECK(cnuasdev_async_poll(dev, done, 8, &n) == CNUASDEV_OK && n == 0,
+	      "polling an empty completion queue reports nothing ready");
+
+	/* Submission stops at the first entry it cannot take and says how
+	 * many it took, rather than silently reordering or dropping. */
+	memset(ops, 0, sizeof(ops));
+	ops[0].opcode = CNUASDEV_OP_NOP;
+	ops[1].opcode = CNUASDEV_OP_COPY_H2D;
+	ops[1].dev_offset = FAKE_ARENA - 8;
+	ops[1].src = (uint64_t)(uintptr_t)src;
+	ops[1].size = sizeof(src);
+	ops[2].opcode = CNUASDEV_OP_NOP;
+	CHECK(cnuasdev_async_submit(dev, ops, 3, &accepted, &first_seq) ==
+	      CNUASDEV_OK, "a batch with a bad entry in the middle submits");
+	CHECK(accepted == 1, "only the operations before the bad one are taken");
+	CHECK(cnuasdev_async_wait(dev, done, 8, 1, 1000, &n) == CNUASDEV_OK &&
+	      n == 1, "the accepted prefix completes");
+
+	/* A batch longer than the driver's limit is refused by the
+	 * library before it reaches the ioctl. */
+	memset(ops, 0, sizeof(ops));
+	for (int i = 0; i < 8; i++)
+		ops[i].opcode = CNUASDEV_OP_NOP;
+	CHECK(cnuasdev_async_submit(dev, ops, 8, &accepted, &first_seq) ==
+	      CNUASDEV_ERR_INVAL,
+	      "a batch longer than the reported limit is refused");
+
+	/* An entirely invalid batch is an error, not a zero-length
+	 * success that the caller would read as "queued". */
+	memset(ops, 0, sizeof(ops));
+	ops[0].opcode = 4242;
+	CHECK(cnuasdev_async_submit(dev, ops, 1, &accepted, &first_seq) ==
+	      CNUASDEV_ERR_INVAL, "a batch with nothing valid in it fails");
+
+	CHECK(cnuasdev_async_wait(dev, done, 8, 1, 0, &n) == CNUASDEV_ERR_AGAIN,
+	      "a non-blocking wait with nothing ready reports try again");
+	CHECK(cnuasdev_async_wait(dev, done, 8, 1, 5, &n) ==
+	      CNUASDEV_ERR_TIMEDOUT,
+	      "a bounded wait with nothing coming reports a timeout");
+
+	cnuasdev_close(dev);
+}
+
