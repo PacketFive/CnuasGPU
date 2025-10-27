@@ -775,3 +775,138 @@ static void test_async(void)
 	cnuasdev_close(dev);
 }
 
+static void test_synchronize_reports_failure(void)
+{
+	cnuasdev_device_t *dev;
+	struct cnuasdev_op ops[2];
+	size_t accepted = 0;
+
+	fake_reset();
+	dev = open_fake();
+	CHECK(dev != NULL, "handle for the synchronise test");
+	if (!dev)
+		return;
+
+	memset(ops, 0, sizeof(ops));
+	ops[0].opcode = CNUASDEV_OP_NOP;
+	CHECK(cnuasdev_async_submit(dev, ops, 1, &accepted, NULL) ==
+	      CNUASDEV_OK && accepted == 1, "one operation queued");
+	CHECK(cnuasdev_synchronize(dev, 1000) == CNUASDEV_OK,
+	      "synchronise drains a clean queue and reports success");
+
+	/* A completion that failed must not be lost just because the
+	 * caller asked for a barrier rather than reaping by hand. */
+	CHECK(cnuasdev_async_submit(dev, ops, 1, &accepted, NULL) ==
+	      CNUASDEV_OK, "one more operation queued");
+	fake.cq[fake.cq_count - 1].result = -ECANCELED;
+	CHECK(cnuasdev_synchronize(dev, 1000) == CNUASDEV_ERR_CANCELED,
+	      "synchronise reports the first failing result it drained");
+
+	cnuasdev_close(dev);
+}
+
+static void test_capability_gating(void)
+{
+	cnuasdev_device_t *dev;
+	struct cnuasdev_op op;
+	struct cnuasdev_completion done[2];
+	uint64_t off = 0;
+	size_t n = 0;
+	void *mapped = NULL;
+
+	fake_reset();
+	fake.caps = CNUASGPU_HOST_CAP_ZEROCOPY;
+	dev = open_fake();
+	CHECK(dev != NULL, "handle with only zero-copy enabled");
+	if (!dev)
+		return;
+
+	memset(&op, 0, sizeof(op));
+	op.opcode = CNUASDEV_OP_NOP;
+	CHECK(cnuasdev_async_submit(dev, &op, 1, NULL, NULL) ==
+	      CNUASDEV_ERR_UNSUPPORTED,
+	      "submit is refused when async is disabled");
+	CHECK(cnuasdev_async_poll(dev, done, 2, &n) == CNUASDEV_ERR_UNSUPPORTED,
+	      "poll is refused when async is disabled");
+	CHECK(cnuasdev_synchronize(dev, 100) == CNUASDEV_ERR_UNSUPPORTED,
+	      "synchronise is refused when async is disabled");
+	CHECK(cnuasdev_async_fd(dev) < 0,
+	      "no pollable descriptor is offered when async is disabled");
+	CHECK(cnuasdev_alloc_flags(dev, 4096, CNUASDEV_ALLOC_F_PINNED, &off) ==
+	      CNUASDEV_ERR_UNSUPPORTED,
+	      "pinned allocation is refused when pinning is disabled");
+	cnuasdev_close(dev);
+
+	fake_reset();
+	fake.caps = CNUASGPU_HOST_CAP_ASYNC;
+	dev = open_fake();
+	CHECK(dev != NULL, "handle with zero-copy disabled");
+	if (!dev)
+		return;
+	CHECK(cnuasdev_mmap(dev, 0, FAKE_PAGE, &mapped) ==
+	      CNUASDEV_ERR_UNSUPPORTED,
+	      "mmap is refused when zero-copy is disabled");
+	cnuasdev_close(dev);
+}
+
+static void test_other_backends_refuse(void)
+{
+	cnuasdev_device_t *dev = NULL;
+	struct cnuasdev_caps caps;
+	struct cnuasdev_op op;
+	uint64_t off = 0;
+	int fd = -1;
+
+	fake_reset();
+	setenv("CNUAS_DEVICE_BACKEND", "host", 1);
+	setenv("CNUAS_HOST_ARENA_MB", "4", 1);
+	CHECK(cnuasdev_open(0, &dev) == CNUASDEV_OK && dev != NULL,
+	      "the in-process arena still opens with the new backend present");
+	if (!dev)
+		return;
+
+	CHECK(cnuasdev_backend(dev) == CNUASDEV_BACKEND_HOST_ARENA,
+	      "the arena handle reports its own backend");
+	CHECK(cnuasdev_query_caps(dev, &caps) == CNUASDEV_OK &&
+	      caps.caps == CNUASDEV_CAP_ZEROCOPY,
+	      "the arena reports zero-copy and nothing it cannot do");
+
+	memset(&op, 0, sizeof(op));
+	op.opcode = CNUASDEV_OP_NOP;
+	CHECK(cnuasdev_async_submit(dev, &op, 1, NULL, NULL) ==
+	      CNUASDEV_ERR_UNSUPPORTED,
+	      "the arena refuses async rather than emulating it");
+	CHECK(cnuasdev_export_dmabuf(dev, 0, FAKE_PAGE, 0, &fd) ==
+	      CNUASDEV_ERR_UNSUPPORTED,
+	      "the arena refuses dma-buf export rather than faking a handle");
+	CHECK(cnuasdev_alloc_flags(dev, 4096, CNUASDEV_ALLOC_F_PINNED, &off) ==
+	      CNUASDEV_ERR_UNSUPPORTED,
+	      "the arena refuses a pinned allocation");
+	CHECK(cnuasdev_alloc_flags(dev, 4096, 0, &off) == CNUASDEV_OK,
+	      "the arena still serves an ordinary allocation through the "
+	      "flagged entry point");
+
+	cnuasdev_close(dev);
+	unsetenv("CNUAS_HOST_ARENA_MB");
+}
+
+int main(void)
+{
+	cnuasdev_set_syscalls(&fake_syscalls);
+
+	test_backend_selection();
+	test_open_and_caps();
+	test_open_rejects_a_foreign_node();
+	test_memory();
+	test_export();
+	test_async();
+	test_synchronize_reports_failure();
+	test_capability_gating();
+	test_other_backends_refuse();
+
+	cnuasdev_set_syscalls(NULL);
+
+	printf("%d check(s), %d failure(s)\n%s\n", checks, failures,
+	       failures ? "FAILED" : "PASSED");
+	return failures ? 1 : 0;
+}
