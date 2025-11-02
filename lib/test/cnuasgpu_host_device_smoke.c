@@ -442,3 +442,207 @@ static void test_pinned(int fd, struct cnuasgpu_host_caps *caps)
 	      "freeing releases the pinned commitment");
 }
 
+static void test_free_rules(int fd)
+{
+	uint64_t off = 0;
+	uint64_t bogus = 0xdeadb000ull;
+
+	CHECK(alloc_flags(fd, 4096, 0, &off) == 0, "allocation for free rules");
+	CHECK(ioctl(fd, CNUASGPU_IOC_FREE, &off) == 0, "free succeeds once");
+	CHECK(ioctl(fd, CNUASGPU_IOC_FREE, &off) < 0 && errno == EINVAL,
+	      "freeing the same offset twice is refused");
+	CHECK(ioctl(fd, CNUASGPU_IOC_FREE, &bogus) < 0 && errno == EINVAL,
+	      "freeing an offset this descriptor never owned is refused");
+}
+
+static void test_dmabuf(struct cnuasgpu_host_caps *caps)
+{
+	struct cnuasgpu_export_dmabuf e;
+	unsigned char pattern[256];
+	unsigned char back[256];
+	uint64_t pinned = 0, unpinned = 0;
+	int fd, dfd;
+	unsigned char *map;
+	pid_t child;
+	int status = 0;
+
+	fd = open_node();
+
+	if (!(caps->caps & CNUASGPU_HOST_CAP_DMABUF)) {
+		memset(&e, 0, sizeof(e));
+		e.abi_version = CNUASGPU_EXPORT_ABI_VERSION;
+		e.size = 4096;
+		CHECK(ioctl(fd, CNUASGPU_IOC_EXPORT_DMABUF, &e) < 0 &&
+		      errno == EOPNOTSUPP,
+		      "export is refused when the feature is off");
+		close(fd);
+		return;
+	}
+
+	CHECK(alloc_flags(fd, 8192, CNUASGPU_HOST_ALLOC_F_PINNED,
+			  &pinned) == 0, "pinned allocation for export");
+	CHECK(alloc_flags(fd, 8192, 0, &unpinned) == 0,
+	      "unpinned allocation for the refusal case");
+
+	for (size_t i = 0; i < sizeof(pattern); i++)
+		pattern[i] = (unsigned char)(0xa0 + (i & 0x1f));
+	CHECK(do_memcpy(fd, pinned, pattern, sizeof(pattern),
+			CNUASGPU_MEMCPY_H2D) == 0, "seed the exported range");
+
+	/* An exporter has to publish a page list that stays valid, and
+	 * only a pinned allocation has one. */
+	memset(&e, 0, sizeof(e));
+	e.abi_version = CNUASGPU_EXPORT_ABI_VERSION;
+	e.dev_offset = unpinned;
+	e.size = 4096;
+	CHECK(ioctl(fd, CNUASGPU_IOC_EXPORT_DMABUF, &e) < 0 &&
+	      errno == EOPNOTSUPP,
+	      "exporting an unpinned allocation is refused");
+
+	memset(&e, 0, sizeof(e));
+	e.abi_version = CNUASGPU_EXPORT_ABI_VERSION;
+	e.dev_offset = pinned;
+	e.size = 4096;
+	e.fd = -1;
+	CHECK(ioctl(fd, CNUASGPU_IOC_EXPORT_DMABUF, &e) == 0 && e.fd >= 0,
+	      "a pinned window exports");
+	dfd = e.fd;
+
+	/* An explicit free of an exported range is a consumer bug, not an
+	 * ordinary teardown, so it is reported rather than deferred. */
+	CHECK(ioctl(fd, CNUASGPU_IOC_FREE, &pinned) < 0 && errno == EBUSY,
+	      "freeing an exported allocation reports EBUSY");
+
+	/*
+	 * DMA_BUF_IOCTL_SYNC passes END straight through, so an unmatched
+	 * END is something any holder of the descriptor can ask for. It
+	 * has to be an error rather than a kernel warning, or userspace
+	 * can taint the kernel at will.
+	 */
+	{
+		struct dma_buf_sync sync;
+
+		memset(&sync, 0, sizeof(sync));
+		sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+		CHECK(ioctl(dfd, DMA_BUF_IOCTL_SYNC, &sync) < 0 &&
+		      errno == EINVAL,
+		      "an unmatched end of CPU access is refused, not warned");
+
+		sync.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ;
+		CHECK(ioctl(dfd, DMA_BUF_IOCTL_SYNC, &sync) == 0,
+		      "a read-direction begin of CPU access is allowed");
+		sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+		CHECK(ioctl(dfd, DMA_BUF_IOCTL_SYNC, &sync) == 0,
+		      "the matching end of CPU access is allowed");
+	}
+
+	map = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, dfd, 0);
+	CHECK(map != MAP_FAILED, "the exported descriptor maps");
+	if (map != MAP_FAILED) {
+		CHECK(memcmp(map, pattern, sizeof(pattern)) == 0,
+		      "the export shows the bytes the device copy wrote");
+
+		/* Cross-process sharing, which is the thing a mapping
+		 * alone cannot do: the child writes through its own
+		 * mapping of the inherited descriptor and the parent
+		 * reads the result through the device. */
+		child = fork();
+		if (child == 0) {
+			unsigned char *cmap = mmap(NULL, 4096,
+						   PROT_READ | PROT_WRITE,
+						   MAP_SHARED, dfd, 0);
+			if (cmap == MAP_FAILED)
+				_exit(2);
+			memset(cmap, 0x77, 128);
+			munmap(cmap, 4096);
+			_exit(0);
+		}
+		CHECK(child > 0, "fork for the cross-process export test");
+		if (child > 0) {
+			waitpid(child, &status, 0);
+			CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+			      "the child mapped the exported descriptor");
+			memset(back, 0, sizeof(back));
+			CHECK(do_memcpy(fd, pinned, back, 128,
+					CNUASGPU_MEMCPY_D2H) == 0,
+			      "read back what the child wrote");
+			int same = 1;
+			for (int i = 0; i < 128; i++)
+				if (back[i] != 0x77)
+					same = 0;
+			checks++;
+			if (!same) {
+				printf("FAIL a write in another process is visible through the device (%s:%d)\n",
+				       __FILE__, __LINE__);
+				failures++;
+			}
+		}
+		munmap(map, 4096);
+	}
+
+	/*
+	 * The export is independent of the descriptor that made it:
+	 * closing the node orphans the allocation rather than reclaiming
+	 * it, and the exported memory stays readable.
+	 */
+	close(fd);
+	map = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, dfd, 0);
+	CHECK(map != MAP_FAILED,
+	      "the export still maps after its node descriptor closed");
+	if (map != MAP_FAILED) {
+		CHECK(memcmp(map + 128, pattern + 128, 128) == 0,
+		      "the orphaned export still holds its bytes");
+		munmap(map, 4096);
+	}
+	close(dfd);
+
+	/* A read-only export must not hand out a writable mapping, and
+	 * the refusal has to survive a later mprotect. */
+	fd = open_node();
+	CHECK(alloc_flags(fd, 4096, CNUASGPU_HOST_ALLOC_F_PINNED,
+			  &pinned) == 0, "pinned allocation for a read-only "
+			  "export");
+	memset(&e, 0, sizeof(e));
+	e.abi_version = CNUASGPU_EXPORT_ABI_VERSION;
+	e.flags = CNUASGPU_EXPORT_F_RDONLY | CNUASGPU_EXPORT_F_CLOEXEC;
+	e.dev_offset = pinned;
+	e.size = 4096;
+	e.fd = -1;
+	CHECK(ioctl(fd, CNUASGPU_IOC_EXPORT_DMABUF, &e) == 0 && e.fd >= 0,
+	      "a read-only window exports");
+	dfd = e.fd;
+	map = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, dfd, 0);
+	CHECK(map == MAP_FAILED && errno == EPERM,
+	      "a writable mapping of a read-only export is refused");
+	if (map != MAP_FAILED)
+		munmap(map, 4096);
+	{
+		struct dma_buf_sync sync;
+
+		memset(&sync, 0, sizeof(sync));
+		sync.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE;
+		CHECK(ioctl(dfd, DMA_BUF_IOCTL_SYNC, &sync) < 0 &&
+		      errno == EPERM,
+		      "a writing begin of CPU access on a read-only export "
+		      "is refused");
+	}
+	map = mmap(NULL, 4096, PROT_READ, MAP_SHARED, dfd, 0);
+	CHECK(map != MAP_FAILED, "a read-only mapping of it is allowed");
+	if (map != MAP_FAILED) {
+		CHECK(mprotect(map, 4096, PROT_READ | PROT_WRITE) < 0,
+		      "mprotect cannot re-acquire write on a read-only "
+		      "export");
+		munmap(map, 4096);
+	}
+	close(dfd);
+	close(fd);
+}
+
+
+/*
+ * The same work as the batched path, submitted one operation at a time,
+ * for a node configured with a queue too small to hold a batch. It
+ * proves the same thing the batched path does -- that operations run in
+ * the order they were submitted and each reports its own completion --
+ * without assuming room the node does not have.
+ */
