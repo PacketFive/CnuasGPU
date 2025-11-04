@@ -646,3 +646,303 @@ static void test_dmabuf(struct cnuasgpu_host_caps *caps)
  * the order they were submitted and each reports its own completion --
  * without assuming room the node does not have.
  */
+static void test_async_small(int fd, struct cnuasgpu_host_caps *caps,
+			     uint64_t off, const unsigned char *src,
+			     size_t src_len)
+{
+	struct cnuasgpu_host_op op;
+	struct cnuasgpu_host_completion done[4];
+	unsigned char back[512];
+	uint64_t seq = 0;
+	uint32_t accepted = 0, n = 0;
+	uint32_t opcodes[3] = {
+		CNUASGPU_HOST_OP_FILL,
+		CNUASGPU_HOST_OP_COPY_H2D,
+		CNUASGPU_HOST_OP_COPY_D2D,
+	};
+
+	(void)caps;
+	for (int i = 0; i < 3; i++) {
+		memset(&op, 0, sizeof(op));
+		op.opcode = opcodes[i];
+		op.user_data = 0xc0 + i;
+		switch (opcodes[i]) {
+		case CNUASGPU_HOST_OP_FILL:
+			op.dev_offset = off;
+			op.src = 0xee;
+			op.size = 4096;
+			break;
+		case CNUASGPU_HOST_OP_COPY_H2D:
+			op.dev_offset = off;
+			op.src = (uint64_t)(uintptr_t)src;
+			op.size = src_len;
+			break;
+		default:
+			op.dev_offset = off + 8192;
+			op.src = off;
+			op.size = 4096;
+			break;
+		}
+		CHECK(submit(fd, &op, 1, &accepted, &seq) == 0 && accepted == 1,
+		      "a single operation submits on a small queue");
+		CHECK(reap(fd, done, 4, 1, 2000, &n) == 0 && n == 1,
+		      "its completion is reaped");
+		if (n == 1) {
+			CHECK(done[0].result == 0,
+			      "the operation reports success");
+			CHECK(done[0].user_data == (uint64_t)(0xc0 + i),
+			      "the completion carries its own cookie");
+		}
+	}
+
+	memset(back, 0, sizeof(back));
+	CHECK(do_memcpy(fd, off + 8192, back, src_len,
+			CNUASGPU_MEMCPY_D2H) == 0, "read back the result");
+	CHECK(memcmp(back, src, src_len) == 0,
+	      "the operations ran in the order they were submitted");
+}
+
+/*
+ * A queue that is full has to refuse rather than grow. Filling it takes
+ * the reported depth exactly, so this also checks that the depth the
+ * node advertises is the depth it enforces.
+ */
+static void test_async_queue_full(int fd, struct cnuasgpu_host_caps *caps)
+{
+	struct cnuasgpu_host_op ops[CNUASGPU_HOST_BATCH_MAX];
+	struct cnuasgpu_host_completion done[64];
+	uint32_t depth = caps->queue_depth;
+	uint32_t batch = caps->batch_max;
+	uint32_t queued = 0;
+	uint32_t accepted = 0, n = 0;
+	uint64_t seq = 0;
+
+	if (depth > 64 || batch > CNUASGPU_HOST_BATCH_MAX)
+		return;
+
+	memset(ops, 0, sizeof(ops));
+	for (uint32_t i = 0; i < batch; i++)
+		ops[i].opcode = CNUASGPU_HOST_OP_NOP;
+
+	while (queued < depth) {
+		uint32_t want = depth - queued < batch ? depth - queued : batch;
+
+		if (submit(fd, ops, want, &accepted, &seq) != 0)
+			break;
+		if (accepted == 0)
+			break;
+		queued += accepted;
+	}
+	CHECK(queued == depth,
+	      "the queue accepts exactly the depth it advertises");
+
+	/* Nothing has been reaped, so the ring is full and the next
+	 * submission has nowhere to go. */
+	CHECK(submit(fd, ops, 1, &accepted, &seq) < 0 && errno == EAGAIN,
+	      "submitting to a full queue reports EAGAIN rather than growing");
+
+	while (queued) {
+		if (reap(fd, done, 64, 1, 2000, &n) != 0 || n == 0)
+			break;
+		queued -= n;
+	}
+	CHECK(queued == 0, "every queued operation produced a completion");
+}
+
+static void test_async(struct cnuasgpu_host_caps *caps)
+{
+	struct cnuasgpu_host_op ops[8];
+	struct cnuasgpu_host_completion done[16];
+	struct cnuasgpu_host_submit s;
+	struct pollfd pfd;
+	unsigned char src[512], back[512];
+	uint64_t off = 0, seq = 0;
+	uint32_t accepted = 0, n = 0;
+	void *noaccess;
+	int fd;
+
+	fd = open_node();
+
+	if (!(caps->caps & CNUASGPU_HOST_CAP_ASYNC)) {
+		memset(ops, 0, sizeof(ops));
+		ops[0].opcode = CNUASGPU_HOST_OP_NOP;
+		CHECK(submit(fd, ops, 1, &accepted, &seq) < 0 &&
+		      errno == EOPNOTSUPP,
+		      "submission is refused when async is disabled");
+		CHECK(reap(fd, done, 4, 0, 0, &n) < 0 && errno == EOPNOTSUPP,
+		      "reaping is refused when async is disabled");
+		pfd.fd = fd;
+		pfd.events = POLLIN;
+		CHECK(poll(&pfd, 1, 0) == 1 && (pfd.revents & POLLERR),
+		      "poll reports an error rather than sleeping forever");
+		close(fd);
+		return;
+	}
+
+	CHECK(caps->queue_depth >= CNUASGPU_HOST_QDEPTH_MIN,
+	      "an async node reports a queue depth");
+	CHECK(caps->batch_max >= CNUASGPU_HOST_BATCH_MIN,
+	      "an async node reports a batch limit");
+
+	CHECK(alloc_flags(fd, 64 * 1024, 0, &off) == 0,
+	      "allocation for the async tests");
+	for (size_t i = 0; i < sizeof(src); i++)
+		src[i] = (unsigned char)(i ^ 0x3c);
+
+	/*
+	 * The queue depth and the batch limit are module parameters, and a
+	 * configuration small enough to make a four-operation batch
+	 * impossible is a configuration worth testing rather than one to
+	 * assume away. The same three operations are submitted either as
+	 * one batch or one at a time, and the ordering property is checked
+	 * the same way afterwards: the fill must land before the copy that
+	 * overwrites part of it, and the device copy must see the result of
+	 * both.
+	 */
+	if (caps->batch_max < 4 || caps->queue_depth < 4) {
+		test_async_small(fd, caps, off, src, sizeof(src));
+		test_async_queue_full(fd, caps);
+		close(fd);
+		return;
+	}
+
+	memset(ops, 0, sizeof(ops));
+	ops[0].opcode = CNUASGPU_HOST_OP_FILL;
+	ops[0].dev_offset = off;
+	ops[0].src = 0xee;
+	ops[0].size = 4096;
+	ops[0].user_data = 0xa1;
+	ops[1].opcode = CNUASGPU_HOST_OP_COPY_H2D;
+	ops[1].dev_offset = off;
+	ops[1].src = (uint64_t)(uintptr_t)src;
+	ops[1].size = sizeof(src);
+	ops[1].user_data = 0xa2;
+	ops[2].opcode = CNUASGPU_HOST_OP_COPY_D2D;
+	ops[2].dev_offset = off + 8192;
+	ops[2].src = off;
+	ops[2].size = 4096;
+	ops[2].user_data = 0xa3;
+	ops[3].opcode = CNUASGPU_HOST_OP_BARRIER;
+	ops[3].user_data = 0xa4;
+
+	CHECK(submit(fd, ops, 4, &accepted, &seq) == 0,
+	      "a four-operation batch submits");
+	CHECK(accepted == 4, "all four operations are accepted");
+
+	pfd.fd = fd;
+	pfd.events = POLLIN;
+	CHECK(poll(&pfd, 1, 2000) == 1 && (pfd.revents & POLLIN),
+	      "the descriptor becomes readable when work completes");
+
+	CHECK(reap(fd, done, 16, 4, 2000, &n) == 0 && n == 4,
+	      "four completions are reaped");
+	if (n == 4) {
+		CHECK(done[0].seq == seq && done[1].seq == seq + 1 &&
+		      done[2].seq == seq + 2 && done[3].seq == seq + 3,
+		      "completions arrive in submission order");
+		CHECK(done[0].user_data == 0xa1 && done[3].user_data == 0xa4,
+		      "each completion carries its own cookie");
+		CHECK(done[0].result == 0 && done[1].result == 0 &&
+		      done[2].result == 0 && done[3].result == 0,
+		      "every operation reports success");
+		CHECK(done[3].opcode == CNUASGPU_HOST_OP_BARRIER,
+		      "the completion carries the opcode it came from");
+	}
+
+	memset(back, 0, sizeof(back));
+	CHECK(do_memcpy(fd, off + 8192, back, sizeof(back),
+			CNUASGPU_MEMCPY_D2H) == 0, "read back the batch result");
+	CHECK(memcmp(back, src, sizeof(src)) == 0,
+	      "the operations ran in the order they were submitted");
+
+	/* An operation that fails at execution reports its own error and
+	 * does not take the batch or the queue with it. */
+	noaccess = mmap(NULL, 4096, PROT_NONE,
+			MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	CHECK(noaccess != MAP_FAILED, "a page the kernel cannot read");
+	if (noaccess != MAP_FAILED) {
+		memset(ops, 0, sizeof(ops));
+		ops[0].opcode = CNUASGPU_HOST_OP_COPY_H2D;
+		ops[0].dev_offset = off;
+		ops[0].src = (uint64_t)(uintptr_t)noaccess;
+		ops[0].size = 4096;
+		ops[0].user_data = 0xb1;
+		ops[1].opcode = CNUASGPU_HOST_OP_NOP;
+		ops[1].user_data = 0xb2;
+
+		CHECK(submit(fd, ops, 2, &accepted, &seq) == 0 &&
+		      accepted == 2, "a batch with a faulting copy submits");
+		CHECK(reap(fd, done, 16, 2, 2000, &n) == 0 && n == 2,
+		      "both completions arrive");
+		if (n == 2) {
+			CHECK(done[0].result == -EFAULT,
+			      "the faulting copy reports EFAULT");
+			CHECK(done[1].result == 0,
+			      "the operation behind it still runs");
+		}
+		munmap(noaccess, 4096);
+	}
+
+	/* Validation happens at submission and stops at the first entry
+	 * that cannot be taken, so the caller learns what was queued. */
+	memset(ops, 0, sizeof(ops));
+	ops[0].opcode = CNUASGPU_HOST_OP_NOP;
+	ops[1].opcode = CNUASGPU_HOST_OP_COPY_D2H;
+	ops[1].dev_offset = caps->devmem_size - 8;
+	ops[1].src = (uint64_t)(uintptr_t)back;
+	ops[1].size = 512;
+	ops[2].opcode = CNUASGPU_HOST_OP_NOP;
+	CHECK(submit(fd, ops, 3, &accepted, &seq) == 0 && accepted == 1,
+	      "submission stops at the first operation it cannot take");
+	CHECK(reap(fd, done, 16, 1, 2000, &n) == 0 && n == 1,
+	      "only the accepted prefix completes");
+
+	memset(ops, 0, sizeof(ops));
+	ops[0].opcode = 4242;
+	CHECK(submit(fd, ops, 1, &accepted, &seq) < 0 && errno == EINVAL,
+	      "a batch with nothing valid in it fails rather than reporting "
+	      "zero accepted");
+
+	memset(&s, 0, sizeof(s));
+	s.abi_version = CNUASGPU_HOST_ASYNC_ABI_VERSION + 1;
+	s.count = 1;
+	s.ops = (uint64_t)(uintptr_t)ops;
+	CHECK(ioctl(fd, CNUASGPU_HOST_IOC_SUBMIT, &s) < 0 && errno == EINVAL,
+	      "an unknown async abi version is refused");
+
+	memset(&s, 0, sizeof(s));
+	s.abi_version = CNUASGPU_HOST_ASYNC_ABI_VERSION;
+	s.count = caps->batch_max + 1;
+	s.ops = (uint64_t)(uintptr_t)ops;
+	CHECK(ioctl(fd, CNUASGPU_HOST_IOC_SUBMIT, &s) < 0 && errno == E2BIG,
+	      "a batch longer than the reported limit is refused");
+
+	/*
+	 * Neither of these waits for work that was never submitted: the
+	 * reap is over work already queued on this descriptor, so an
+	 * unsatisfiable request is answered now rather than slept on.
+	 */
+	CHECK(reap(fd, done, 16, 1, 0, &n) < 0 && errno == EAGAIN,
+	      "a non-blocking reap with nothing ready reports EAGAIN");
+	CHECK(reap(fd, done, 16, 1, 20, &n) < 0 && errno == ETIMEDOUT,
+	      "a bounded reap with nothing coming reports ETIMEDOUT");
+	CHECK(reap(fd, done, 16, 1, -1, &n) < 0 && errno == EAGAIN,
+	      "an unbounded reap with nothing coming reports EAGAIN rather "
+	      "than sleeping for good");
+	CHECK(reap(fd, done, 16, caps->queue_depth + 1, -1, &n) < 0 &&
+	      errno == EINVAL,
+	      "a reap for more completions than the queue can hold is refused");
+
+	test_async_queue_full(fd, caps);
+
+	close(fd);
+}
+
+/*
+ * Closing a descriptor with work still queued must neither leak the
+ * work nor wait for all of it: the queue is failed with -ECANCELED and
+ * the close returns. What this test can show from userspace is that it
+ * returns promptly and that the node is still healthy afterwards; a
+ * use-after-free would show up as a crash or a lockdep splat in the
+ * guest running it.
+ */
