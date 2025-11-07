@@ -946,3 +946,274 @@ static void test_async(struct cnuasgpu_host_caps *caps)
  * use-after-free would show up as a crash or a lockdep splat in the
  * guest running it.
  */
+static void test_close_with_inflight(struct cnuasgpu_host_caps *caps)
+{
+	struct cnuasgpu_host_op ops[CNUASGPU_HOST_BATCH_MIN + 8];
+	uint32_t batch = caps->batch_max < 8 ? caps->batch_max : 8;
+	uint64_t off = 0, seq = 0;
+	uint32_t accepted = 0;
+	int fd;
+
+	if (!(caps->caps & CNUASGPU_HOST_CAP_ASYNC))
+		return;
+
+	for (int round = 0; round < 8; round++) {
+		fd = open_node();
+		if (alloc_flags(fd, 1024 * 1024, 0, &off) != 0) {
+			close(fd);
+			break;
+		}
+		memset(ops, 0, sizeof(ops));
+		for (uint32_t i = 0; i < batch; i++) {
+			ops[i].opcode = CNUASGPU_HOST_OP_FILL;
+			ops[i].dev_offset = off;
+			ops[i].src = 0x11 + i;
+			ops[i].size = 1024 * 1024;
+			ops[i].user_data = i;
+		}
+		if (submit(fd, ops, batch, &accepted, &seq) != 0)
+			accepted = 0;
+		/* Close immediately, while the worker is still running. */
+		close(fd);
+	}
+
+	fd = open_node();
+	CHECK(fd >= 0, "the node still opens after repeated close-with-work");
+	CHECK(alloc_flags(fd, 4096, 0, &off) == 0,
+	      "the node still allocates after repeated close-with-work");
+	close(fd);
+}
+
+
+/* ---- Concurrency ------------------------------------------------------
+ *
+ * Two descriptors are cheap to reason about; one descriptor shared by two
+ * threads is where the interesting races live, because nothing serialises
+ * ioctls on a file. Both cases below are ones a single-threaded test
+ * cannot reach at all, and both are memory-safety or ordering properties
+ * rather than functional ones, so this is written to be run under a
+ * kernel with KASAN and lockdep, which is what scripts/run-hostdev-vm.sh
+ * does.
+ */
+
+struct race_ctx {
+	int fd;
+	uint32_t flags;
+	uint64_t size;
+	int rounds;
+	/* The last offset the allocator was handed. Offsets come from a
+	 * bump allocator, so publishing it tells the freeing thread where
+	 * the next allocation will land, which is what turns a race that
+	 * needs luck into one that is hit on nearly every round. */
+	volatile uint64_t published;
+	volatile int allocating;
+	volatile int stop;
+	int alloc_ok;
+	int export_ok;
+};
+
+static void *race_alloc(void *arg)
+{
+	struct race_ctx *c = arg;
+	uint64_t off;
+
+	for (int i = 0; i < c->rounds && !c->stop; i++) {
+		c->allocating = 1;
+		if (alloc_flags(c->fd, c->size, c->flags, &off) != 0)
+			break;
+		c->alloc_ok++;
+		c->published = off;
+		(void)ioctl(c->fd, CNUASGPU_IOC_FREE, &off);
+	}
+	c->stop = 1;
+	return NULL;
+}
+
+/*
+ * Free the offsets the allocator is about to be handed, so that the free
+ * lands inside the other thread's allocation call rather than after it.
+ * A pinned allocation populates its pages with the device lock dropped,
+ * which is the window this is aiming at.
+ */
+static void *race_free(void *arg)
+{
+	struct race_ctx *c = arg;
+
+	while (!c->stop) {
+		uint64_t base = c->published;
+
+		for (int k = 0; k <= 3; k++) {
+			uint64_t off = base + (uint64_t)k * c->size;
+
+			(void)ioctl(c->fd, CNUASGPU_IOC_FREE, &off);
+		}
+	}
+	return NULL;
+}
+
+/*
+ * Export the last page of the range the allocator is working on. A
+ * pinned allocation is linked before its pages are populated, so this
+ * lands on a range that is findable but not yet backed. The export must
+ * refuse it cleanly; publishing a page list with a hole in it would warn
+ * from the kernel, which the guest harness treats as a failure.
+ */
+static void *race_export(void *arg)
+{
+	struct race_ctx *c = arg;
+
+	while (!c->stop) {
+		uint64_t base = c->published;
+
+		/*
+		 * Offsets come from a bump allocator, so the allocation
+		 * being populated right now starts one step past the last
+		 * one that finished. Its final page is the last to be
+		 * filled, which is the page most likely to still be
+		 * missing.
+		 */
+		for (int k = 1; k <= 2; k++) {
+			struct cnuasgpu_export_dmabuf e;
+
+			memset(&e, 0, sizeof(e));
+			e.abi_version = CNUASGPU_EXPORT_ABI_VERSION;
+			e.flags = CNUASGPU_EXPORT_F_CLOEXEC;
+			e.dev_offset = base + (uint64_t)k * c->size - 4096;
+			e.size = 4096;
+			e.fd = -1;
+			if (ioctl(c->fd, CNUASGPU_IOC_EXPORT_DMABUF, &e) == 0 &&
+			    e.fd >= 0) {
+				c->export_ok++;
+				close(e.fd);
+			}
+		}
+	}
+	return NULL;
+}
+
+/*
+ * The export racer on its own, with nothing freeing underneath it, so
+ * that it competes only with the allocation it is trying to catch
+ * mid-populate.
+ */
+static void test_concurrent_export(struct cnuasgpu_host_caps *caps)
+{
+	struct cnuasgpu_host_caps now;
+	struct race_ctx c = { .rounds = 64, .size = 4 * 1024 * 1024 };
+	pthread_t a, x;
+	uint64_t remaining;
+	int fd;
+
+	if (!(caps->caps & CNUASGPU_HOST_CAP_PINNED) ||
+	    !(caps->caps & CNUASGPU_HOST_CAP_DMABUF))
+		return;
+
+	fd = open_node();
+	c.fd = fd;
+	c.flags = CNUASGPU_HOST_ALLOC_F_PINNED;
+
+	if (get_caps(fd, &now) != 0) {
+		close(fd);
+		return;
+	}
+	remaining = arena_remaining(fd, now.devmem_size);
+	if (c.size > remaining / 4)
+		c.size = remaining / 4;
+	if (c.size > now.pinned_max)
+		c.size = now.pinned_max;
+	c.size &= ~(uint64_t)4095;
+	if (c.size < 256 * 1024) {
+		close(fd);
+		return;
+	}
+	/* Leave one allocation's worth of arena behind, so the sanity
+	 * check after the race is not competing with the race for the
+	 * last of it. */
+	if ((uint64_t)c.rounds * c.size + c.size > remaining)
+		c.rounds = (int)(remaining / c.size) - 1;
+	if (c.rounds < 1) {
+		close(fd);
+		return;
+	}
+
+	/* Free each allocation so the pinned ceiling is not the limit. */
+	CHECK(pthread_create(&a, NULL, race_alloc, &c) == 0,
+	      "allocating thread starts for the export race");
+	CHECK(pthread_create(&x, NULL, race_export, &c) == 0,
+	      "exporting thread starts");
+	pthread_join(a, NULL);
+	c.stop = 1;
+	pthread_join(x, NULL);
+
+	CHECK(c.alloc_ok > 0, "the export race made progress");
+	close(fd);
+}
+
+static void test_concurrent_alloc_free(struct cnuasgpu_host_caps *caps)
+{
+	struct cnuasgpu_host_caps now;
+	struct race_ctx c = { .rounds = 400, .size = 1024 * 1024 };
+	pthread_t a, b, d, x;
+	int exporting = 0;
+	uint64_t remaining;
+	uint64_t off;
+	int fd = open_node();
+
+	c.fd = fd;
+	c.flags = (caps->caps & CNUASGPU_HOST_CAP_PINNED) ?
+		  CNUASGPU_HOST_ALLOC_F_PINNED : 0;
+
+	/*
+	 * The bump allocator never reuses an offset, so this can only run
+	 * inside whatever arena the earlier cases left. A node too small
+	 * for a meaningful number of rounds is skipped rather than failed:
+	 * arena size is a module parameter and the point of this case is
+	 * the race, not the size.
+	 */
+	if (get_caps(fd, &now) != 0) {
+		close(fd);
+		return;
+	}
+	remaining = arena_remaining(fd, now.devmem_size);
+	if (c.size > remaining / 8)
+		c.size = remaining / 8;
+	if (c.flags && c.size > now.pinned_max)
+		c.size = now.pinned_max;
+	c.size &= ~(uint64_t)4095;
+	if (c.size < 64 * 1024) {
+		printf("skip: only %llu bytes of arena left for the race case\n",
+		       (unsigned long long)remaining);
+		close(fd);
+		return;
+	}
+	/* Leave one allocation's worth of arena behind, so the sanity
+	 * check after the race is not competing with the race for the
+	 * last of it. */
+	if ((uint64_t)c.rounds * c.size + c.size > remaining)
+		c.rounds = (int)(remaining / c.size) - 1;
+	if (c.rounds < 1) {
+		close(fd);
+		return;
+	}
+
+	CHECK(pthread_create(&a, NULL, race_alloc, &c) == 0,
+	      "allocating thread starts");
+	CHECK(pthread_create(&b, NULL, race_free, &c) == 0,
+	      "first freeing thread starts");
+	CHECK(pthread_create(&d, NULL, race_free, &c) == 0,
+	      "second freeing thread starts");
+	if (c.flags && (caps->caps & CNUASGPU_HOST_CAP_DMABUF))
+		exporting = pthread_create(&x, NULL, race_export, &c) == 0;
+	pthread_join(a, NULL);
+	c.stop = 1;
+	pthread_join(b, NULL);
+	pthread_join(d, NULL);
+	if (exporting)
+		pthread_join(x, NULL);
+
+	CHECK(c.alloc_ok > 0, "the race made progress");
+	CHECK(alloc_flags(fd, 4096, 0, &off) == 0,
+	      "the node still allocates after concurrent alloc and free");
+	close(fd);
+}
+
