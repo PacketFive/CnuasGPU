@@ -8,7 +8,10 @@ all: cnuasrt_smoke multi_gpu_smoke compute_smoke sgemm_smoke compute_backend_smo
      cnuasrt_activation_smoke cnuasdev_host_smoke \
      compute_so_smoke cnuasir_object_smoke cnuasblas_smoke \
      cnuasblas_host_smoke cnuaslink_frame_smoke cnuasccl_smoke \
-     cnuasir_interp_smoke cnuasrt_module_smoke cnuasdev_arena_size_smoke
+     cnuasccl_link_smoke \
+     cnuasir_interp_smoke cnuasrt_module_smoke cnuasdev_arena_size_smoke \
+     cnuasgpu_host_abi_smoke cnuasdev_hostdev_fake_smoke \
+     cnuasgpu_host_device_smoke
 
 cnuasrt_smoke: cnuasrt_smoke.c
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $< $(LIBS)
@@ -26,11 +29,24 @@ cnuaslink_frame_smoke: cnuaslink_frame_smoke.c ../libcnuasdev/cnuaslink_frame.c
 
 # CnuasCCL bootstrap and collectives. Compiles the library sources
 # directly for the same reason as the frame test: neither needs a device,
-# and v0.1 moves data over the caller's channel rather than the fabric.
-# -lpthread because the test runs its ranks as real threads; a single
-# threaded stand in would pass whether or not the allgather rendezvous.
+# and payload moves over an injectable link transport supplied by the
+# test itself. -lpthread because the test runs its ranks as real threads;
+# a single threaded stand in would pass whether or not the allgather
+# rendezvous.
 cnuasccl_smoke: cnuasccl_smoke.c ../libcnuasccl/cnuasccl_bootstrap.c \
-                ../libcnuasccl/cnuasccl_coll.c
+                ../libcnuasccl/cnuasccl_coll.c \
+                ../libcnuasccl/cnuasccl_frame.c
+	$(CC) $(CFLAGS) -o $@ $^ -lpthread -lm
+
+# CnuasCCL payload transport over CnuasLink. Exercises the injectable
+# link transport that carries the collective payload and refuses to
+# fall back to the bootstrap channel. Runs entirely on the build host
+# through a fake transport that captures every byte, so a build that
+# accidentally sends payload over the bootstrap channel fails here
+# rather than silently agreeing with itself.
+cnuasccl_link_smoke: cnuasccl_link_smoke.c ../libcnuasccl/cnuasccl_bootstrap.c \
+                     ../libcnuasccl/cnuasccl_coll.c \
+                     ../libcnuasccl/cnuasccl_frame.c
 	$(CC) $(CFLAGS) -o $@ $^ -lpthread -lm
 
 # CnuasIR interpreter and the kernels the interpreting backend ships.
@@ -52,6 +68,39 @@ cnuasrt_module_smoke: cnuasrt_module_smoke.c
 # definition: it is the code that stands in for one.
 cnuasdev_host_smoke: cnuasdev_host_smoke.c
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $< -lcnuasdev
+
+# Host character-device ABI: struct layout, ioctl numbers, flag values,
+# the agreement between the kernel's flag space and libcnuasdev's, and
+# the shared validators. Includes the driver headers directly and links
+# nothing, so it runs on any build machine and cannot pass because of a
+# stale library.
+cnuasgpu_host_abi_smoke: cnuasgpu_host_abi_smoke.c \
+                         ../../driver/cnuasgpu_host.h \
+                         ../../driver/cnuasgpu.h \
+                         ../libcnuasdev/cnuasdev.h
+	$(CC) $(CFLAGS) -o $@ $<
+
+# The library half of the host character-device path against a fake
+# driver, through the syscall table in cnuasdev_priv.h. Compiles the
+# library sources directly, for the same reason cnuaslink_frame_smoke
+# does: a failure is then attributable to the code under test.
+cnuasdev_hostdev_fake_smoke: cnuasdev_hostdev_fake_smoke.c \
+                             ../libcnuasdev/cnuasdev.c \
+                             ../libcnuasdev/cnuasdev_host.c \
+                             ../libcnuasdev/cnuasdev_hostdev.c \
+                             ../libcnuasdev/cnuasdev_priv.h \
+                             ../../driver/cnuasgpu_host.h
+	$(CC) $(CFLAGS) -o $@ cnuasdev_hostdev_fake_smoke.c \
+	    ../libcnuasdev/cnuasdev.c ../libcnuasdev/cnuasdev_host.c \
+	    ../libcnuasdev/cnuasdev_hostdev.c
+
+# The same path against the real cnuasgpu_host.ko. Built everywhere, run
+# only by `make check-device`; reports 77 when no node is present.
+# -lpthread because two of its cases share one descriptor between threads,
+# which is where the races that a single-threaded test cannot reach live.
+cnuasgpu_host_device_smoke: cnuasgpu_host_device_smoke.c \
+                            ../../driver/cnuasgpu_host.h
+	$(CC) $(CFLAGS) -o $@ $< -lpthread
 
 # Arena sizing and the 4 GiB offset boundary. Declares a very large arena
 # but touches only a few pages, so it is as cheap as the small tests.
@@ -118,9 +167,11 @@ compute_so_smoke: compute_so_smoke.c
 # that it failed; nothing here should normally use it.
 HOST_TESTS := compute_backend_smoke compute_so_smoke cnuasir_object_smoke \
               cnuasblas_host_smoke cnuaslink_frame_smoke cnuasccl_smoke \
+              cnuasccl_link_smoke \
               cnuasir_interp_smoke cnuasrt_module_smoke \
               cnuasdev_host_smoke cnuasrt_activation_smoke \
-              cnuasdev_arena_size_smoke
+              cnuasdev_arena_size_smoke cnuasgpu_host_abi_smoke \
+              cnuasdev_hostdev_fake_smoke
 
 # cnuasrt_activation_smoke resolves device pointers through libcnuasrt, so
 # it needs a device. It sits in HOST_TESTS because the host device backend
@@ -162,11 +213,35 @@ check: $(HOST_TESTS) $(HOSTDEV_TESTS)
 	echo; echo "host tests: $$fail failure(s), $$skip skipped"; \
 	[ $$fail -eq 0 ]
 
+# Needs a loaded cnuasgpu_host.ko and an openable /dev/cnuasgpu_hostN.
+# Reports 77 (skip) when the module is absent, which is the normal case
+# on a build machine; scripts/run-hostdev-vm.sh runs it in a throwaway
+# guest where the module can be loaded.
+DEVICE_TESTS := cnuasgpu_host_device_smoke
+
+check-device: $(DEVICE_TESTS)
+	@fail=0; skip=0; \
+	for t in $(DEVICE_TESTS); do \
+	    printf '== %s\n' "$$t"; \
+	    if ./$$t >/dev/null 2>&1; then \
+	        echo "   PASS"; \
+	    elif [ $$? -eq 77 ]; then \
+	        echo "   SKIP"; skip=$$((skip+1)); \
+	    else \
+	        echo "   FAIL"; ./$$t 2>&1 | tail -30; fail=$$((fail+1)); \
+	    fi; \
+	done; \
+	echo; echo "device tests: $$fail failure(s), $$skip skipped"; \
+	[ $$fail -eq 0 ]
+
 clean:
 	rm -f cnuasrt_smoke multi_gpu_smoke compute_smoke sgemm_smoke compute_backend_smoke \
 	      compute_so_smoke cnuasir_object_smoke cnuasblas_smoke \
-	      cnuasblas_host_smoke cnuaslink_frame_smoke cnuasccl_smoke cnuasrt_activation_smoke \
+	      cnuasblas_host_smoke cnuaslink_frame_smoke cnuasccl_smoke \
+	      cnuasccl_link_smoke cnuasrt_activation_smoke \
 	      cnuasdev_host_smoke cnuasdev_arena_size_smoke \
-	      cnuasir_interp_smoke cnuasrt_module_smoke
+	      cnuasir_interp_smoke cnuasrt_module_smoke \
+	      cnuasgpu_host_abi_smoke cnuasdev_hostdev_fake_smoke \
+	      cnuasgpu_host_device_smoke
 
-.PHONY: all check clean
+.PHONY: all check check-device clean

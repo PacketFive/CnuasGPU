@@ -1217,3 +1217,153 @@ static void test_concurrent_alloc_free(struct cnuasgpu_host_caps *caps)
 	close(fd);
 }
 
+struct submit_ctx {
+	int fd;
+	int rounds;
+	uint32_t batch;
+	uint64_t dev_offset;
+	int failures;
+};
+
+static void *race_submit(void *arg)
+{
+	struct submit_ctx *c = arg;
+	struct cnuasgpu_host_op ops[CNUASGPU_HOST_BATCH_MAX];
+	unsigned char buf[256];
+	uint32_t accepted = 0;
+	uint64_t seq = 0;
+
+	/*
+	 * Copies rather than nops, and a batch large enough that the queue
+	 * often has room for only part of it. A copy carries a reference
+	 * to the submitting address space, and releasing one for an
+	 * operation the queue had no room for can sleep, so this is the
+	 * shape that puts real work between reserving a sequence number
+	 * and queueing the operation it belongs to.
+	 */
+	memset(buf, 0xa5, sizeof(buf));
+	memset(ops, 0, sizeof(ops));
+	for (uint32_t i = 0; i < c->batch; i++) {
+		ops[i].opcode = CNUASGPU_HOST_OP_COPY_H2D;
+		ops[i].dev_offset = c->dev_offset;
+		ops[i].src = (uint64_t)(uintptr_t)buf;
+		ops[i].size = sizeof(buf);
+	}
+
+	for (int i = 0; i < c->rounds; i++) {
+		if (submit(c->fd, ops, c->batch, &accepted, &seq) < 0 &&
+		    errno != EAGAIN)
+			c->failures++;
+	}
+	return NULL;
+}
+
+/*
+ * Two threads submitting on one descriptor. The sequence number a
+ * submission is given and the moment its work is queued have to be the
+ * same event, or a later submission can be executed first and the
+ * ordering the ABI promises, which BARRIER and cnuasdev_synchronize are
+ * built on, is not true. Reaped completions must therefore be strictly
+ * ascending in seq.
+ */
+static void test_concurrent_submit(struct cnuasgpu_host_caps *caps)
+{
+	struct submit_ctx c = { .rounds = 200 };
+	struct cnuasgpu_host_completion done[64];
+	pthread_t a, b;
+	uint64_t last = 0;
+	int have_last = 0;
+	int out_of_order = 0;
+	uint32_t n = 0;
+	uint32_t cap = caps->queue_depth < 64 ? caps->queue_depth : 64;
+	int fd;
+
+	if (!(caps->caps & CNUASGPU_HOST_CAP_ASYNC))
+		return;
+	if (caps->batch_max > CNUASGPU_HOST_BATCH_MAX)
+		return;
+
+	fd = open_node();
+	c.fd = fd;
+	c.batch = caps->batch_max;
+	if (alloc_flags(fd, 64 * 1024, 0, &c.dev_offset) != 0) {
+		close(fd);
+		return;
+	}
+
+	CHECK(pthread_create(&a, NULL, race_submit, &c) == 0,
+	      "first submitting thread starts");
+	CHECK(pthread_create(&b, NULL, race_submit, &c) == 0,
+	      "second submitting thread starts");
+
+	/*
+	 * Drain while they run, so completions are observed interleaved
+	 * with submission rather than after it, and slowly enough that the
+	 * queue is often nearly full and a submission is only partly
+	 * accepted.
+	 */
+	for (int i = 0; i < 6000; i++) {
+		if (reap(fd, done, cap, 0, 0, &n) != 0)
+			break;
+		for (uint32_t j = 0; j < n; j++) {
+			if (have_last && done[j].seq <= last)
+				out_of_order++;
+			last = done[j].seq;
+			have_last = 1;
+		}
+		usleep(50);
+	}
+
+	pthread_join(a, NULL);
+	pthread_join(b, NULL);
+
+	while (reap(fd, done, cap, 0, 0, &n) == 0 && n > 0) {
+		for (uint32_t j = 0; j < n; j++) {
+			if (have_last && done[j].seq <= last)
+				out_of_order++;
+			last = done[j].seq;
+			have_last = 1;
+		}
+	}
+
+	CHECK(c.failures == 0,
+	      "concurrent submission fails only with EAGAIN");
+	CHECK(have_last, "concurrent submission produced completions");
+	CHECK(out_of_order == 0,
+	      "completions from two submitting threads are strictly ordered");
+
+	close(fd);
+}
+
+int main(void)
+{
+	struct cnuasgpu_host_caps caps;
+	int fd;
+
+	fd = open_node();
+	printf("node: %s\n", devnode());
+
+	test_node_and_caps(fd, &caps);
+	printf("caps=0x%08x arena=%llu MiB pinned_max=%llu queue_depth=%u batch_max=%u\n",
+	       caps.caps, (unsigned long long)(caps.devmem_size >> 20),
+	       (unsigned long long)caps.pinned_max, caps.queue_depth,
+	       caps.batch_max);
+
+	test_unimplemented(fd);
+	test_alloc_and_zerocopy(fd, &caps);
+	test_memcpy_bounds(fd, &caps);
+	test_pinned(fd, &caps);
+	test_free_rules(fd);
+	close(fd);
+
+	test_dmabuf(&caps);
+	test_async(&caps);
+	test_close_with_inflight(&caps);
+	test_concurrent_export(&caps);
+	test_concurrent_alloc_free(&caps);
+	test_concurrent_submit(&caps);
+
+	printf("%d check(s), %d failure(s)\n%s\n", checks, failures,
+	       failures ? "FAILED" : "PASSED");
+	return failures ? 1 : 0;
+}
