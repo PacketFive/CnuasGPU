@@ -58,6 +58,7 @@ and BAR memory, whereas the host module allocates and maps kernel-owned
 pages. This lets the user--kernel ABI, pinned mappings, DMA-BUF export
 and asynchronous queues run without a VM. The design, parameters and limits
 are in
+[CnuasGPU_Host_CharDev.md](CnuasGPU_Host_CharDev.md).
 
 References below to the node-less form mean the `host` backend specifically,
 not both host deployment modes.
