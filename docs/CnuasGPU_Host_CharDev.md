@@ -199,3 +199,185 @@ so a flag cannot be added to it without breaking every compiled consumer.
 `CNUASGPU_IOC_ALLOC` keeps working unchanged and means an unpinned
 allocation.
 
+### 4.3 Sharing through dma-buf
+
+`CNUASGPU_IOC_EXPORT_DMABUF`, the same request structure `cnuasgpu.ko`
+uses, exports a page-aligned window of a pinned allocation as a dma-buf
+descriptor. That descriptor can be sent over a unix socket or inherited
+across `fork`, and imported by another process or by a kernel subsystem.
+
+What is exported is host RAM. Unlike the exporter in `cnuasgpu.c`, which
+publishes a window of a PCI BAR:
+
+- an importer needs no `peer2peer` capability, and `map_dma_buf` builds a
+  real page-backed scatter list through `dma_map_sgtable`;
+- `vmap` hands back an ordinary kernel pointer rather than one tagged
+  `is_iomem`, so importers may `memcpy` instead of `memcpy_toio`;
+- `mmap` of the descriptor inserts the same pages the node maps, so a
+  write through the exported descriptor and a device-to-host copy see the
+  same bytes.
+
+For that reason the `peer_rdma` sysfs attribute of a host node reads 0
+and `CNUASGPU_IOC_CAPS` reports no capability bits at all. Both of the
+bits that ioctl can report describe things a host node does not have: a
+CnuasLink fabric, and a dma-buf export that is peer memory in the
+peer-to-peer sense. The dma-buf capability of a host node is reported by
+`CNUASGPU_HOST_IOC_CAPS` and by the `dmabuf` sysfs attribute.
+
+Ownership and lifetime follow `cnuasgpu.ko` exactly:
+
+- the exported descriptor is independent of the node descriptor it came
+  from, so closing the node orphans the allocation rather than reclaiming
+  it, and the export stays valid until its last reference goes away;
+- `CNUASGPU_IOC_FREE` of an exported range is refused with `-EBUSY`,
+  because an explicit free of memory somebody is reading is a consumer
+  bug rather than an ordinary teardown;
+- an export holds a reference on the module, so the module cannot be
+  unloaded out from under an importer;
+- `CNUASGPU_EXPORT_F_RDONLY` refuses a writable mapping and clears
+  `VM_MAYWRITE`, so a later `mprotect` cannot re-acquire what was
+  refused, and refuses `begin_cpu_access` in a writing direction, which
+  is how a CPU-access importer learns the window is read-only.
+
+Exporting an unpinned allocation is refused with `-EOPNOTSUPP`: an
+exporter has to publish a page list that stays valid for as long as the
+importer holds the descriptor, and only a pinned allocation has one.
+Exporting a pinned allocation whose pages are still being populated on
+another thread is refused with `-EAGAIN`, which is a transient condition
+rather than a refusal of the request.
+
+An unmatched `DMA_BUF_IOCTL_SYNC` end is refused with `-EINVAL`. The
+dma-buf core passes that ioctl straight through with no pairing check of
+its own, so an unmatched end is something any holder of the descriptor
+can ask for, which makes it a caller error to report rather than a kernel
+invariant to warn about.
+
+### 4.4 Batched asynchronous queues
+
+A submission is a vector of operations that the driver executes in order
+on a per-descriptor work item. Order is a property of the queue rather
+than a hint: operation N+1 starts only after operation N has finished.
+
+One unbound workqueue serves the whole module. A `work_struct` is never
+run concurrently with itself, so a single item draining its own FIFO
+gives strict per-descriptor ordering without a workqueue per open file.
+
+| Opcode | Operands | Meaning |
+|---|---|---|
+| `COPY_H2D` | `src` a user address, `dev_offset` an arena offset | copy into the arena |
+| `COPY_D2H` | `src` a user address, `dev_offset` an arena offset | copy out of the arena |
+| `COPY_D2D` | both arena offsets, ranges disjoint | copy within the arena |
+| `FILL` | `src` a byte value | fill a range |
+| `BARRIER` | none | completes after everything submitted before it |
+| `NOP` | none | completes immediately |
+
+Completion semantics are the point of the design.
+
+- Every accepted operation produces exactly one completion carrying its
+  sequence number, its opcode, the caller's cookie and a result of 0 or a
+  negative errno. There is no path on which an operation is accepted and
+  then dropped, and none on which an operation is reported complete
+  before its work has run.
+- Submission stops at the first entry it cannot take and reports how many
+  it took in `accepted`. Nothing is queued behind a rejected operation,
+  so the order the caller wrote is the order that runs. A submission with
+  nothing valid in it fails rather than reporting zero accepted.
+- Capacity is reserved at submission time, so `inflight` plus ready
+  completions never exceeds `queue_depth` and the completion ring cannot
+  overflow. A submission to a full queue reports `-EAGAIN`.
+- A copy from a user address the kernel cannot read completes with
+  `-EFAULT`, and the operation behind it still runs.
+- There is no fallback to synchronous execution. With `async=N`,
+  `CNUASGPU_HOST_IOC_SUBMIT` and `CNUASGPU_HOST_IOC_WAIT` return
+  `-EOPNOTSUPP`, `poll` reports `EPOLLERR` rather than leaving a poller
+  asleep for good, and the caller uses `CNUASGPU_IOC_MEMCPY`.
+
+`BARRIER` is the synchronisation primitive: submit work, submit a
+barrier, wait for the barrier's sequence number. Because the executor is
+serial per descriptor, a barrier is an ordering point a caller can wait
+on rather than a fence across independent queues, of which there are
+none.
+
+Reaping through `CNUASGPU_HOST_IOC_WAIT` waits for work already submitted
+on the descriptor and never for work that has not been submitted yet, so
+a request that nothing in flight can satisfy is answered now rather than
+slept on.
+
+| `timeout_ms` | Fewer than `min_count` ready | Result |
+|---|---|---|
+| 0 | always | `-EAGAIN` |
+| above 0 | unreachable or deadline missed | `-ETIMEDOUT` |
+| below 0 | unreachable from work in flight | `-EAGAIN` |
+| below 0 | reachable | sleeps until satisfied |
+
+Nothing is consumed on any of those, so no completion is lost by asking
+too early, and a failed copy out of the completions leaves them queued
+for a retry. A caller submitting from another thread submits before it
+waits.
+
+`poll` reports `EPOLLIN | EPOLLRDNORM` when a completion is ready, so a
+caller with its own event loop can use the node descriptor directly.
+
+#### 4.4.1 How a copy reaches user memory from a worker
+
+A workqueue worker is a kernel thread and has no user mapping of its own,
+so `copy_from_user` in one would have nothing to copy from. Submission
+takes a reference on the submitting address space with `mmget`, and the
+worker borrows it with `kthread_use_mm` for the duration of the copy.
+That reference is what keeps the address space intact until the copy is
+done, even if the process has since exited, and it is dropped when the
+operation completes or is cancelled.
+
+Only copies take it. `FILL`, `BARRIER` and `NOP` never touch user memory.
+
+---
+
+## 5. Security and lifetime
+
+**Bounds and overflow.** Every offset and length is checked with
+`check_add_overflow` against the arena before use, so a range that wraps
+is rejected rather than laundered into a plausible in-range value. Page
+alignment is a wrapping add on a 64-bit size, so a size near the top
+would round to zero and yield an allocation that never advanced the bump
+allocator; both allocation entry points refuse it with `-EOVERFLOW`,
+because the size rules live in the one function they share rather than in
+either of them. The
+shared validators in `driver/cnuasgpu_host.h` are free of kernel
+dependencies, so the host-side ABI test exercises the code the driver
+runs rather than a re-implementation that can drift.
+
+**Ownership.** Allocations belong to the descriptor that made them and
+are reclaimed when it closes. A dma-buf export is refused for a range
+this descriptor does not own, and for a range that crosses an allocation
+boundary.
+
+**Isolation.** The arena is one shared address space. Any descriptor open
+on the node can copy from any offset, exactly as any descriptor open on
+`/dev/cnuasgpuN` can copy from any part of BAR1. That is why the default
+node mode is 0600. A host node is not a multi-tenant boundary and should
+not be published to untrusted processes.
+
+**Overlap.** An overlapping device-to-device copy is refused rather than
+turned into a `memmove`. The PCI driver copies through MMIO, where an
+overlapping copy is undefined, and a host node that accepted it would let
+code pass here and corrupt data against the emulated device.
+
+**Close with work in flight.** Closing a descriptor marks it draining,
+which makes the worker fail the rest of its FIFO with `-ECANCELED`
+instead of executing it, then waits with `cancel_work_sync`. Nothing is
+freed until that returns, so a work item can never outlive the state it
+points at, and the close returns in bounded time however much was queued.
+
+**Module unload.** An open descriptor, a live mapping and a live dma-buf
+export each hold a reference on the module, so `rmmod` cannot run while
+any of them exists. Teardown warns if it ever finds one anyway, so a
+future change that breaks the invariant is loud rather than silently
+reclaiming memory somebody is using.
+
+**Resource bounds.** Host memory is bounded by `devmem_mb` per node.
+Pinned memory is bounded by `pinned_max_mb`. Queued work is bounded by
+`queue_depth`, and a single submission by `batch_max`. A submission
+allocates at most `batch_max` operation records.
+
+---
+
