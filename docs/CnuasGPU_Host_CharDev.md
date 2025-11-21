@@ -381,3 +381,271 @@ allocates at most `batch_max` operation records.
 
 ---
 
+## 6. Installing, loading and unloading
+
+```sh
+# Build both modules against a kernel tree
+make -C driver KDIR=/lib/modules/$(uname -r)/build
+
+# Load with the defaults: one node, 64 MiB arena, every feature on
+sudo insmod driver/cnuasgpu_host.ko
+
+# Or with an explicit configuration
+sudo insmod driver/cnuasgpu_host.ko \
+    devices=2 devmem_mb=256 pinned_max_mb=64 \
+    queue_depth=128 batch_max=64 devnode_mode=0660
+
+ls -l /dev/cnuasgpu_host*
+cat /sys/class/cnuasgpu_host/cnuasgpu_host0/caps
+
+sudo rmmod cnuasgpu_host
+```
+
+`rmmod` fails with `EBUSY` while any descriptor, mapping or export is
+open. That is the intended behaviour, not a bug to work around.
+
+### 6.1 Sysfs
+
+Per node, under `/sys/class/cnuasgpu_host/cnuasgpu_hostN/`:
+
+| Attribute | Meaning |
+|---|---|
+| `backend` | always `host_cdev` |
+| `caps` | the capability mask, matching `CNUASGPU_HOST_IOC_CAPS` |
+| `devmem_size` | arena bytes |
+| `devmem_used` | live allocations, bytes |
+| `devmem_reserved` | high-water mark of the bump allocator, bytes |
+| `resident_bytes` | arena bytes actually committed to host pages |
+| `pinned_bytes` | pinned bytes committed now |
+| `pinned_max` | the configured ceiling, 0 when pinning is off |
+| `zerocopy`, `pinned`, `dmabuf`, `async` | the feature toggles |
+| `queue_depth`, `batch_max` | async limits, 0 when async is off |
+| `exports` | live dma-buf exports |
+| `opens` | open descriptors |
+| `export_align` | required export alignment |
+| `peer_rdma` | always 0, see section 4.3 |
+
+---
+
+## 7. Userspace
+
+### 7.1 Choosing a backend
+
+`CNUAS_DEVICE_BACKEND` takes `host`, `device` or `hostdev`. Unset, the
+search order is `/dev/cnuasgpuN`, then `/dev/cnuasgpu_hostN`, then the
+in-process arena.
+
+The order is deliberate. A host node is never chosen in preference to an
+emulated device, because a machine with both is a machine running a real
+CnuasGPU function with the host module also loaded, and picking the
+software one there would silently take a consumer off the device it asked
+for. Each of the three explicit values refuses to fall back, so a caller
+that requires one backend can reject a substitution.
+
+### 7.2 CnuasDev
+
+```c
+#include <cnuas/cnuasdev.h>
+
+cnuasdev_device_t *dev;
+struct cnuasdev_caps caps;
+uint64_t off;
+int dmabuf_fd;
+
+cnuasdev_open(0, &dev);
+cnuasdev_query_caps(dev, &caps);
+
+if (caps.caps & CNUASDEV_CAP_PINNED)
+        cnuasdev_alloc_flags(dev, 1 << 20, CNUASDEV_ALLOC_F_PINNED, &off);
+else
+        cnuasdev_alloc(dev, 1 << 20, &off);
+
+if (caps.caps & CNUASDEV_CAP_DMABUF)
+        cnuasdev_export_dmabuf(dev, off, 1 << 20,
+                               CNUASDEV_EXPORT_F_CLOEXEC, &dmabuf_fd);
+```
+
+Asynchronous submission, with the completions reaped by hand:
+
+```c
+struct cnuasdev_op ops[3] = {
+        { .opcode = CNUASDEV_OP_FILL,     .dev_offset = off,
+          .src = 0, .size = 4096, .user_data = 1 },
+        { .opcode = CNUASDEV_OP_COPY_H2D, .dev_offset = off,
+          .src = (uint64_t)(uintptr_t)buf, .size = len, .user_data = 2 },
+        { .opcode = CNUASDEV_OP_BARRIER,  .user_data = 3 },
+};
+struct cnuasdev_completion done[3];
+size_t accepted, n;
+
+cnuasdev_async_submit(dev, ops, 3, &accepted, NULL);
+cnuasdev_async_wait(dev, done, 3, accepted, 1000, &n);
+```
+
+Or with the completions discarded and only the first failure reported:
+
+```c
+cnuasdev_async_submit(dev, ops, 2, &accepted, NULL);
+cnuasdev_synchronize(dev, 1000);
+```
+
+`cnuasdev_async_fd` returns a descriptor that becomes readable when a
+completion is ready, for a caller running its own event loop.
+
+The other two backends report the capability bits clear and refuse these
+calls with `CNUASDEV_ERR_UNSUPPORTED`. Nothing is emulated in their
+place: an in-process arena cannot hand another process a descriptor for
+its own heap, and `cnuasgpu.ko`'s BAR is not page-backed host memory.
+
+### 7.3 CnuasRT
+
+`libcnuasrt` is unchanged and behaves the same on all three backends. It
+opens a device, maps offset 0 for the full device memory size once, and
+caches the base, which the host node supports directly.
+
+The asynchronous surface stops at CnuasDev on purpose. A CnuasRT stream
+API is a larger design question than a device backend, and adding one
+here would fix its shape before the question has been asked. Anything
+that wants batched submission today calls CnuasDev.
+
+---
+
+## 8. Testing
+
+| Test | Gate | What it covers |
+|---|---|---|
+| `lib/test/cnuasgpu_host_abi_smoke` | none | struct layout, ioctl numbers, flag and opcode values, the agreement between the kernel flag space and CnuasDev's, and the shared validators |
+| `lib/test/cnuasdev_hostdev_fake_smoke` | none | the library half against a fake driver injected through the syscall table: backend selection order, capability gating, partial acceptance, error mapping, synchronise |
+| `lib/test/cnuasgpu_host_device_smoke` | a loaded module | everything only the real module can show, listed below |
+| `scripts/run-hostdev-vm.sh` | qemu, busybox, cpio | runs the gated test once per feature configuration in a throwaway guest |
+
+The first two run in the ordinary `make -C lib check`. The third reports
+77, a skip, when no node is present, and runs from `make -C lib
+check-device`.
+
+What the gated test covers:
+
+- the node exists with no PCI function, and sysfs and the ioctls agree;
+- a mapping and a copy address the same pages, in both directions;
+- mappings and copies past the end of the arena are refused, as are
+  ranges that wrap;
+- a pinned allocation is refused by the ceiling with `-EDQUOT` while an
+  unpinned one over the arena still reports `-ENOMEM`, and the accounting
+  moves with the allocation;
+- a dma-buf export outlives the descriptor that made it, is refused for
+  an unpinned allocation, blocks an explicit free, refuses a writable
+  mapping when read-only, and carries a write from a second process back
+  through the device;
+- asynchronous operations run in submission order, report their own
+  errors, make the descriptor readable, fill the queue to exactly the
+  advertised depth and then refuse, and are cancelled rather than leaked
+  when the descriptor closes with work queued;
+- the calls a host node does not implement return `-EOPNOTSUPP` rather
+  than `-ENOTTY`, so a caller can tell an absent feature from an old
+  driver;
+- three cases share one descriptor between threads, which is where the
+  races a single-threaded test cannot reach live: allocation against
+  concurrent free of the same offset, export of a range that is still
+  being populated, and two threads submitting at once, whose completions
+  must still be strictly ordered.
+
+The threaded cases were written against the bugs they catch. With the
+allocation reference count removed, the first reports
+`BUG: KASAN: slab-use-after-free in cnuasgpu_host_do_alloc`; with the
+readiness check removed, the second warns from the export path; with
+sequence numbering split from queueing, the third observes completions
+out of order. All three fail the guest run, so they have detection power
+rather than only passing.
+
+The guest harness runs that test under the default configuration, with
+each of `async`, `zerocopy`, `pinned` and `dmabuf` turned off, with the
+smallest configuration the parameters allow, and on the third of three
+nodes. It then checks that seven invalid parameter combinations refuse to
+load, that `rmmod` succeeds and removes the nodes, and that the kernel
+log contains no `BUG`, `WARNING`, general protection fault or
+use-after-free report.
+
+Pointing `KERNEL` and `KDIR` at a tree built with `CONFIG_KASAN`,
+`CONFIG_PROVE_LOCKING`, `CONFIG_DEBUG_ATOMIC_SLEEP`, `CONFIG_DEBUG_LIST`,
+`CONFIG_DEBUG_SPINLOCK` and `CONFIG_DEBUG_MUTEXES` runs the same suite
+with those checks active, which is how the threaded cases above earn
+their value.
+
+---
+
+## 9. Performance
+
+There is no benchmark here, and no claim that the character device is
+faster than the in-process arena. It is not obvious that it would be, and
+the shape of the two paths says why.
+
+The in-process arena resolves an allocation to a pointer with no system
+call at all, and `cnuasdev_mmap` hands back an interior pointer into
+memory the caller already owns. The character device does the same work
+across a system call boundary. For the operations a compute backend
+performs on already-mapped memory, both end up as ordinary loads and
+stores to host RAM at the same speed, because after `mmap` there is no
+kernel involvement in either.
+
+Where they differ:
+
+| Operation | In-process arena | Host character device |
+|---|---|---|
+| `alloc` | a locked bump, tens of nanoseconds | one ioctl |
+| `memcpy` | `memcpy` | one ioctl plus `copy_to_user` or `copy_from_user` |
+| `mmap` | pointer arithmetic | one `mmap`, then faults as pages are touched |
+| load and store through the mapping | host RAM | host RAM |
+| asynchronous batch | not available | one ioctl per batch, then a worker |
+| sharing with another process | not available | dma-buf |
+
+A system call on a current x86-64 host costs on the order of hundreds of
+nanoseconds, and more with mitigations enabled; a page fault costs more
+than that. Those are the costs the character device adds. Whether they
+matter depends entirely on how much work each call carries, which is why
+the asynchronous interface batches: one ioctl carrying `batch_max`
+operations amortises the boundary crossing that one ioctl per operation
+would pay every time.
+
+Anyone wanting numbers should measure, and the measurement has to be
+described before it means anything:
+
+1. State the machine, the kernel version, the mitigation settings and
+   whether the arena was pre-faulted, since the first touch of each page
+   is a fault and the second is not.
+2. Separate the fixed cost from the throughput. Time `NOP` submissions to
+   get the boundary crossing, and large `FILL` or `COPY_D2D` operations
+   to get the copy rate, rather than reporting one number that mixes
+   them.
+3. Compare like with like. An in-process `memcpy` against an ioctl
+   `memcpy` measures the system call. An in-process store through a
+   pointer against a store through a mapping measures nothing, because
+   they are the same instruction.
+4. Report the batch size. A submission of one operation and a submission
+   of 32 have the same fixed cost, so throughput per operation is a
+   function of the batch and quoting it without one is meaningless.
+
+The reason to use the character device is not speed. It is the three
+things section 1 lists: an exercised ioctl path, sharing between
+processes, and work that continues after the call returns.
+
+---
+
+## 10. Limits
+
+- The arena is committed on demand and never released while the device
+  exists. Freeing an allocation releases its address space accounting and
+  its pinned commitment, not its pages. Host memory therefore grows to
+  the high-water mark of what has been touched, bounded by `devmem_mb`.
+- Offsets are never reused, so a long-running process that allocates and
+  frees repeatedly will exhaust the arena even though little is live.
+  That matches `cnuasgpu.ko`, deliberately: a better allocator here would
+  let code work against a host node and then fail against the driver.
+- There is no CnuasLink fabric. The three link ioctls return
+  `-EOPNOTSUPP`.
+- There is no MSI, no interrupt and no register file. `CNUASGPU_IOC_INFO`
+  answers from driver state rather than from MMIO.
+- A dma-buf export is host RAM, so it is not peer memory in the
+  peer-to-peer sense and `cnuas-peermem`'s capability probe reports it as
+  such.
+- The asynchronous executor is serial per descriptor. Two descriptors
+  proceed independently, one does not.
