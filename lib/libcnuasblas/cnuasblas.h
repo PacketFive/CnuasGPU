@@ -13,7 +13,8 @@
  * cannot express with those primitives it refuses with
  * CNUASBLAS_STATUS_NOT_SUPPORTED rather than quietly computing
  * something else. The refusals are listed per routine below, and all of
- * them are lifted by the kernels that arrive with cnuascc.
+ * them are lifted by the kernels that arrive with cnuascc. See
+ * docs/datasheets/Cnuas_Math_Libraries_Datasheet.md.
  */
 #ifndef CNUASBLAS_H
 #define CNUASBLAS_H
