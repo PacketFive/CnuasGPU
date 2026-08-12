@@ -254,7 +254,7 @@ integration rather than things a user can configure around.
    autoregressive decode stays on the CPU, which is the same split
    `ggml-blas` produces.
 
-Measured on a released Ollama build with `qwen3:0.6b` and
+Measured on Ollama 0.32.9, which ships ggml 0.19.0, with `qwen3:0.6b` and
 no Cnuas variable set anywhere: the answer is correct and 41 matrix
 multiplications executed on CnuasGPU, at 1024x510x1024 and
 1024x510x3072, totalling 71.7 GFLOP. No performance claim is attached to

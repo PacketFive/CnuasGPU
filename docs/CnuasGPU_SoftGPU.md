@@ -221,8 +221,8 @@ Windows packages an out-of-tree backend can be loaded **without
 rebuilding or patching Ollama**. macOS packages set both options off and
 statically embed Metal, so this does not apply there.
 
-This has been run rather than reasoned about. A released Ollama build was
-installed from the upstream release archive and started
+This has been run rather than reasoned about. Ollama 0.32.9, which ships
+ggml 0.19.0, was installed from the upstream release archive and started
 as
 
 ```console
