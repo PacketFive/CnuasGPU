@@ -27,6 +27,9 @@ device/RDMA gate was present.
 
 | Component | Delivered surface | Guide | Practical example | Validation and result | Gate |
 |---|---|---|---|---|---|
+| Kernel/device backends | `cnuasgpu.ko`, `cnuasgpu_host.ko`; PCI, host-arena, and host-character-device paths | [CnuasDev and device backends](CnuasDev.md) | [`examples/cnuasdev_host.c`](../../examples/cnuasdev_host.c) | `make -C examples check-cnuasdev` — **PASS**; `make -C lib/test check-device` for a real host node | Kernel headers to build; loaded module/device node to execute gated paths |
+| CnuasDev | Enumeration, info/caps, allocation, copies, mapping, hostdev pinned/dma-buf/async calls, CnuasLink frames | [CnuasDev and device backends](CnuasDev.md) | [`examples/cnuasdev_host.c`](../../examples/cnuasdev_host.c) | `make -C examples check-cnuasdev` — **PASS**; covered more deeply by `make -C lib check` | Pinned, dma-buf, async, and live CnuasLink require the relevant kernel backend |
+| CnuasRT | Device lifecycle/memory, vector ops, activations, softmax, SGEMM/SGEMM-NT, module load/launch | [CnuasRT](CnuasRT.md) | [`examples/cnuasrt_vector_add.c`](../../examples/cnuasrt_vector_add.c), [`examples/cnuasrt_launch.c`](../../examples/cnuasrt_launch.c) | `make -C examples check-cnuasrt` — **PASS** for scalar and CnuasIR paths | Real PCI/host-character-device execution requires its node; host arena is portable |
 
 ## Explicitly not delivered
 
