@@ -26,6 +26,7 @@ callbacks or provide an equivalent transport.
 make -C examples check-cnuasccl
 ```
 
+[`examples/cnuasccl_single_rank.c`](../../examples/cnuasccl_single_rank.c)
 shows the bootstrap contract and a valid single-rank all-reduce. Single-rank
 collectives copy locally and need no link transport.
 
