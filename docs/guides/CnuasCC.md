@@ -16,6 +16,7 @@ python3 tools/cnuascc-compile.py \
 
 Installed, the command is named `cnuascc`.
 
+[`examples/cnuascc/saxpy.cnuascc`](../../examples/cnuascc/saxpy.cnuascc)
 uses the canonical vectorizable loop form:
 
 ```c

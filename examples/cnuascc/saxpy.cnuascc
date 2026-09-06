@@ -1,0 +1,6 @@
+// CnuasCC SAXPY example. SPDX-License-Identifier: Apache-2.0
+kernel void saxpy(float *y, float *x, float *alpha, int n)
+{
+    for (int i = 0; i < n; i += 1)
+        y[i] = alpha[0] * x[i] + y[i];
+}

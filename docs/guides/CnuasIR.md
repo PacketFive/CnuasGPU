@@ -35,6 +35,7 @@ make -C examples check-cnuasrt
 ```
 
 The pipeline compiles
+[`examples/cnuascc/saxpy.cnuascc`](../../examples/cnuascc/saxpy.cnuascc),
 validates/disassembles the object, parses it through
 [`cnuasir_object_info.c`](../../examples/cnuasir_object_info.c), and launches
 it through CnuasRT's CnuasIR backend.
