@@ -20,12 +20,49 @@ lib/test/compute_smoke
 lib/test/sgemm_smoke
 lib/test/compute_backend_smoke
 lib/test/compute_so_smoke
+lib/test/cnuasir_object_smoke
+lib/test/cnuasblas_smoke
+lib/test/cnuasblas_host_smoke
+lib/test/cnuaslink_frame_smoke
+lib/test/cnuasdev_host_smoke
+lib/test/cnuasdev_arena_size_smoke
+lib/test/cnuasrt_activation_smoke
+lib/test/cnuasgpu_host_abi_smoke
+lib/test/cnuasdev_hostdev_fake_smoke
+lib/test/cnuasgpu_host_device_smoke
+lib/libcnuasblas/*.o
+lib/libcnuasblas/*.so*
+lib/cnuasir/*.o
+lib/cnuasir/*.a
 driver/test/cnuasgpu_link_test
 driver/test/cnuasgpu_link_recv
 tools/cnuassmi/cnuassmi
+
+# Scratch build trees: run-hostdev-vm.sh and the out-of-tree module builds
+out/
 
 # Editor / OS
 .vscode/
 .idea/
 *.swp
 .DS_Store
+tools/__pycache__/
+tools/cnuasir/__pycache__/
+tools/cnuascc/__pycache__/
+tools/test/__pycache__/
+lib/test/cnuasccl_smoke
+lib/test/cnuasccl_link_smoke
+lib/test/cnuasir_interp_smoke
+lib/test/cnuasrt_module_smoke
+lib/test/activation_exhaustive
+integration/ggml/libggml-cnuas.so
+
+# Peer memory (dma-buf export -> ibv_reg_dmabuf_mr)
+peermem/cnuas-peermem-smoke
+peermem/test/peermem_abi_smoke
+peermem/test/peermem_api_smoke
+peermem/test/peermem_lifetime_smoke
+
+# FPGA simulation artefacts: generated vectors, testbench binaries, logs
+fpga/build/
+fpga/libero/
