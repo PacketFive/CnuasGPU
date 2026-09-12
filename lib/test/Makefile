@@ -155,6 +155,16 @@ compute_backend_smoke: compute_backend_smoke.c ../compute/libcnuas_compute.a
 	    -Wl,--whole-archive ../compute/libcnuas_compute.a -Wl,--no-whole-archive \
 	    -lpthread -lm -lgomp -ldl
 
+# Full-domain activation evidence. Kept out of `all` and `check` because each
+# backend evaluates five functions over all 2^32 binary32 inputs.
+activation_exhaustive: activation_exhaustive.c ../compute/libcnuas_compute.a
+	$(CC) $(CFLAGS) -DCNUAS_HAVE_AVX512 -fopenmp -o $@ $< \
+	    -Wl,--whole-archive ../compute/libcnuas_compute.a -Wl,--no-whole-archive \
+	    -lpthread -lm -lgomp -ldl
+
+exhaustive: activation_exhaustive
+	./activation_exhaustive $${CNUAS_EXHAUSTIVE_BACKEND:-avx2}
+
 # Per-backend shared objects (Phase 6.1 Stage B). Opens the artefacts with
 # dlopen() the way the 6.1c loader will, so it links against neither the
 # archive nor libcnuasrt; -rdynamic is unnecessary and no rpath is wanted,
@@ -242,6 +252,6 @@ clean:
 	      cnuasdev_host_smoke cnuasdev_arena_size_smoke \
 	      cnuasir_interp_smoke cnuasrt_module_smoke \
 	      cnuasgpu_host_abi_smoke cnuasdev_hostdev_fake_smoke \
-	      cnuasgpu_host_device_smoke
+	      cnuasgpu_host_device_smoke activation_exhaustive
 
-.PHONY: all check check-device clean
+.PHONY: all check check-device exhaustive clean
