@@ -169,11 +169,20 @@ They are checked two ways. `lib/test/compute_backend_smoke.c` runs the
 differential test against an independent double-precision oracle on every
 backend, including the saturating tails. `lib/test/activation_exhaustive.c`
 goes further and sweeps **all 2^32 binary32 bit patterns** per function
-against the same oracle; it is not part of `make check` because it takes
-roughly seven minutes per function. Both AVX2 and AVX-512 have been run
+against the same oracle; it is not part of `make check` because it is a
+full-domain evidence run. Reproduce one backend with:
+
+```sh
+CNUAS_EXHAUSTIVE_BACKEND=avx2 make -C lib/test exhaustive
+```
+
+At revision `f3e5f47ed84fe22840469c07cc4117e4acc69901`, the AVX2 run on a
+12-thread AMD Ryzen 5 PRO 5650GE completed all five unary functions in
+3 minutes 35.79 seconds, consumed 215.77 CPU seconds, and reached
+2,816 KiB maximum resident memory. Both AVX2 and AVX-512 have been run
 over the full domain on hardware, with identical error figures: `relu`
 bit-exact, `sigmoid` 3 ulp, `tanh` 1 ulp, `silu` worst case 1.5 percent of
-the conformance tolerance, `gelu` within tolerance.
+the conformance tolerance, and `gelu` within tolerance.
 
 The sweep judges by the conformance tolerance pair rather than by raw ulp,
 and the reason is visible in the `gelu` figures, which show a maximum of
@@ -529,4 +538,3 @@ performance is observability.
 
 Decisions that remain open for this component are carried in the
 [Cnuas Roadmap](https://packetfive.github.io/cnuas/Cnuas_Roadmap/).
-
