@@ -29,6 +29,11 @@ test: libcnuasrt libcnuasblas libcnuasccl compute cnuasir
 check: test
 	$(MAKE) -C test check
 
+# Adds the group that needs a loaded cnuasgpu_host.ko. Each test skips
+# (exit 77) rather than failing when its gate is missing.
+check-device: test
+	$(MAKE) -C test check-device
+
 clean:
 	for d in $(SUBDIRS); do $(MAKE) -C $$d clean; done
 
@@ -38,4 +43,4 @@ install:
 	$(MAKE) -C libcnuasblas install
 	$(MAKE) -C libcnuasccl install
 
-.PHONY: all check clean install $(SUBDIRS)
+.PHONY: all check check-device clean install $(SUBDIRS)

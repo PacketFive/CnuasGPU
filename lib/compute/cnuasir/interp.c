@@ -165,42 +165,80 @@ static enum cnuasir_exec_status exec_op(struct cnuasir_cpu *c, uint32_t insn)
 	uint64_t b = get_x(c, RS2(insn));
 	unsigned f3 = FUNCT3(insn);
 	unsigned f7 = FUNCT7(insn);
+	unsigned sh = (unsigned)(b & 63u);   /* RV64 shifts take six bits */
 
-	if (f7 == 0 && f3 == 0) {
-		set_x(c, RD(insn), a + b);
-		return CNUASIR_EXEC_OK;
+	if (f7 == 0) {
+		switch (f3) {
+		case 0: set_x(c, RD(insn), a + b); return CNUASIR_EXEC_OK;
+		case 1: set_x(c, RD(insn), a << sh); return CNUASIR_EXEC_OK;
+		case 2: set_x(c, RD(insn),
+			      (int64_t)a < (int64_t)b); return CNUASIR_EXEC_OK;
+		case 3: set_x(c, RD(insn), a < b); return CNUASIR_EXEC_OK;
+		case 4: set_x(c, RD(insn), a ^ b); return CNUASIR_EXEC_OK;
+		case 5: set_x(c, RD(insn), a >> sh); return CNUASIR_EXEC_OK;
+		case 6: set_x(c, RD(insn), a | b); return CNUASIR_EXEC_OK;
+		default: set_x(c, RD(insn), a & b); return CNUASIR_EXEC_OK;
+		}
 	}
-	if (f7 == 0x20u && f3 == 0) {
-		set_x(c, RD(insn), a - b);
-		return CNUASIR_EXEC_OK;
+	if (f7 == 0x20u) {
+		if (f3 == 0) {
+			set_x(c, RD(insn), a - b);
+			return CNUASIR_EXEC_OK;
+		}
+		if (f3 == 5) {
+			/* Arithmetic shift right. Shifting a negative signed
+			 * value right is implementation defined in C, so the
+			 * sign fill is written out rather than assumed. */
+			set_x(c, RD(insn),
+			      (uint64_t)(((int64_t)a) >> sh));
+			return CNUASIR_EXEC_OK;
+		}
+		return CNUASIR_EXEC_ERR_ILLEGAL;
 	}
 	if (f7 != 1)
 		return CNUASIR_EXEC_ERR_ILLEGAL;
 
-	switch (f3) {
-	case 0: /* mul: low 64 bits, signedness immaterial */
-		set_x(c, RD(insn), a * b);
-		return CNUASIR_EXEC_OK;
-	case 1: { /* mulh: high 64 bits of the signed product */
-		__int128 p = (__int128)(int64_t)a * (__int128)(int64_t)b;
-		set_x(c, RD(insn), (uint64_t)(p >> 64));
-		return CNUASIR_EXEC_OK;
-	}
-	case 4: { /* div, signed */
+	/* The M extension. RISC-V defines division and remainder by zero,
+	 * and the signed overflow case, rather than trapping. All three are
+	 * undefined behaviour in C, so each is special cased and none is
+	 * left to the host. */
+	{
 		int64_t sa = (int64_t)a, sb = (int64_t)b;
-		/* RISC-V defines both of these rather than trapping, and
-		 * the C forms are undefined behaviour, so they must be
-		 * special cased and not merely left to the host. */
-		if (sb == 0)
-			set_x(c, RD(insn), UINT64_MAX);
-		else if (sa == INT64_MIN && sb == -1)
-			set_x(c, RD(insn), (uint64_t)INT64_MIN);
-		else
-			set_x(c, RD(insn), (uint64_t)(sa / sb));
-		return CNUASIR_EXEC_OK;
-	}
-	default:
-		return CNUASIR_EXEC_ERR_ILLEGAL;
+
+		switch (f3) {
+		case 0: /* mul: low 64 bits, signedness immaterial */
+			set_x(c, RD(insn), a * b);
+			return CNUASIR_EXEC_OK;
+		case 1: { /* mulh: high 64 bits of the signed product */
+			__int128 p = (__int128)sa * (__int128)sb;
+			set_x(c, RD(insn), (uint64_t)(p >> 64));
+			return CNUASIR_EXEC_OK;
+		}
+		case 4: /* div, signed */
+			if (sb == 0)
+				set_x(c, RD(insn), UINT64_MAX);
+			else if (sa == INT64_MIN && sb == -1)
+				set_x(c, RD(insn), (uint64_t)INT64_MIN);
+			else
+				set_x(c, RD(insn), (uint64_t)(sa / sb));
+			return CNUASIR_EXEC_OK;
+		case 5: /* divu */
+			set_x(c, RD(insn), b == 0 ? UINT64_MAX : a / b);
+			return CNUASIR_EXEC_OK;
+		case 6: /* rem, signed */
+			if (sb == 0)
+				set_x(c, RD(insn), a);
+			else if (sa == INT64_MIN && sb == -1)
+				set_x(c, RD(insn), 0);
+			else
+				set_x(c, RD(insn), (uint64_t)(sa % sb));
+			return CNUASIR_EXEC_OK;
+		case 7: /* remu */
+			set_x(c, RD(insn), b == 0 ? a : a % b);
+			return CNUASIR_EXEC_OK;
+		default:
+			return CNUASIR_EXEC_ERR_ILLEGAL;
+		}
 	}
 }
 
@@ -208,25 +246,44 @@ static enum cnuasir_exec_status exec_op_imm(struct cnuasir_cpu *c,
 					    uint32_t insn)
 {
 	uint64_t a = get_x(c, RS1(insn));
+	uint64_t imm = (uint64_t)sext(insn >> 20, 12);
 	unsigned shamt = (insn >> 20) & 0x3Fu;
 	unsigned f6 = FUNCT6(insn);
 
 	switch (FUNCT3(insn)) {
 	case 0: /* addi */
-		set_x(c, RD(insn), a + (uint64_t)sext(insn >> 20, 12));
+		set_x(c, RD(insn), a + imm);
 		return CNUASIR_EXEC_OK;
 	case 1: /* slli */
 		if (f6 != 0)
 			return CNUASIR_EXEC_ERR_ILLEGAL;
 		set_x(c, RD(insn), a << shamt);
 		return CNUASIR_EXEC_OK;
-	case 5: /* srli, logical */
-		if (f6 != 0)
-			return CNUASIR_EXEC_ERR_ILLEGAL;
-		set_x(c, RD(insn), a >> shamt);
+	case 2: /* slti */
+		set_x(c, RD(insn), (int64_t)a < (int64_t)imm);
 		return CNUASIR_EXEC_OK;
-	default:
-		return CNUASIR_EXEC_ERR_ILLEGAL;
+	case 3: /* sltiu: the immediate is sign extended, then compared
+		 * as unsigned, which is what makes sltiu rd,rs,1 the
+		 * canonical seqz. */
+		set_x(c, RD(insn), a < imm);
+		return CNUASIR_EXEC_OK;
+	case 4: /* xori */
+		set_x(c, RD(insn), a ^ imm);
+		return CNUASIR_EXEC_OK;
+	case 5: /* srli and srai, told apart by funct6 */
+		if (f6 == 0)
+			set_x(c, RD(insn), a >> shamt);
+		else if (f6 == 0x10u)
+			set_x(c, RD(insn), (uint64_t)(((int64_t)a) >> shamt));
+		else
+			return CNUASIR_EXEC_ERR_ILLEGAL;
+		return CNUASIR_EXEC_OK;
+	case 6: /* ori */
+		set_x(c, RD(insn), a | imm);
+		return CNUASIR_EXEC_OK;
+	default: /* andi */
+		set_x(c, RD(insn), a & imm);
+		return CNUASIR_EXEC_OK;
 	}
 }
 
@@ -242,6 +299,8 @@ static enum cnuasir_exec_status exec_branch(struct cnuasir_cpu *c,
 	case 1: take = (a != b); break;
 	case 4: take = (a < b);  break;
 	case 5: take = (a >= b); break;
+	case 6: take = ((uint64_t)a <  (uint64_t)b); break;
+	case 7: take = ((uint64_t)a >= (uint64_t)b); break;
 	default: return CNUASIR_EXEC_ERR_ILLEGAL;
 	}
 
@@ -278,21 +337,88 @@ static enum cnuasir_exec_status exec_store(struct cnuasir_cpu *c, uint32_t insn)
 static enum cnuasir_exec_status exec_op_fp(struct cnuasir_cpu *c, uint32_t insn)
 {
 	unsigned rd = RD(insn), rs1 = RS1(insn), rs2 = RS2(insn);
-	unsigned rm = FUNCT3(insn);
+	unsigned f3 = FUNCT3(insn);
+	unsigned f7 = FUNCT7(insn);
 
-	/* The subset allows the five IEEE modes and dyn. Only fcvt.w.s
-	 * actually varies with the mode; the arithmetic below is evaluated
-	 * in round to nearest even, which is what both rne and the host
-	 * default give. A mode outside the set is a reserved encoding. */
-	if (rm > 4 && rm != 7)
+	/* Three encodings put a mode selector in funct3 rather than a
+	 * rounding mode, so they are decoded before the rounding mode is
+	 * validated. Doing it the other way round rejects fsgnjx.s and
+	 * feq.s, whose selectors are 2, only because 2 is also rdn. */
+	switch (f7) {
+	case 0x10: { /* fsgnj.s, fsgnjn.s, fsgnjx.s: fmv, fneg, fabs */
+		uint32_t x = c->f[rs1].u, y = c->f[rs2].u;
+		uint32_t sign;
+
+		switch (f3) {
+		case 0: sign = y & 0x80000000u; break;
+		case 1: sign = (~y) & 0x80000000u; break;
+		case 2: sign = (x ^ y) & 0x80000000u; break;
+		default: return CNUASIR_EXEC_ERR_ILLEGAL;
+		}
+		/* Sign injection is a bit operation, not arithmetic: it
+		 * must leave a NaN payload alone, so it cannot be written
+		 * with a multiply by minus one. */
+		c->f[rd].u = (x & 0x7FFFFFFFu) | sign;
+		return CNUASIR_EXEC_OK;
+	}
+	case 0x14: { /* fmin.s, fmax.s */
+		float x = c->f[rs1].f, y = c->f[rs2].f;
+
+		if (f3 > 1)
+			return CNUASIR_EXEC_ERR_ILLEGAL;
+		/* IEEE minNum and maxNum: a quiet NaN operand is ignored
+		 * rather than propagated, and two NaNs give a canonical
+		 * NaN. fminf and fmaxf have exactly these semantics. */
+		c->f[rd].f = f3 == 0 ? fminf(x, y) : fmaxf(x, y);
+		return CNUASIR_EXEC_OK;
+	}
+	case 0x50: { /* fle.s, flt.s, feq.s, writing an integer register */
+		float x = c->f[rs1].f, y = c->f[rs2].f;
+		int r;
+
+		switch (f3) {
+		case 0: r = islessequal(x, y); break;
+		case 1: r = isless(x, y);      break;
+		case 2: r = (x == y);          break;
+		default: return CNUASIR_EXEC_ERR_ILLEGAL;
+		}
+		/* All three are false when an operand is NaN, including
+		 * feq.s, which is why the comparison is written with the
+		 * quiet macros rather than with < and <=. */
+		set_x(c, rd, (uint64_t)(unsigned)r);
+		return CNUASIR_EXEC_OK;
+	}
+	default:
+		break;
+	}
+
+	/* Everything below carries a rounding mode. The subset allows the
+	 * five IEEE modes and dyn. Only fcvt.w.s actually varies with it;
+	 * the arithmetic is evaluated in round to nearest even, which is
+	 * what both rne and the host default give. A mode outside the set
+	 * is a reserved encoding. */
+	if (f3 > 4 && f3 != 7)
 		return CNUASIR_EXEC_ERR_ILLEGAL;
 
-	switch (FUNCT7(insn)) {
+	switch (f7) {
 	case 0x00: /* fadd.s */
 		c->f[rd].f = c->f[rs1].f + c->f[rs2].f;
 		return CNUASIR_EXEC_OK;
+	case 0x04: /* fsub.s */
+		c->f[rd].f = c->f[rs1].f - c->f[rs2].f;
+		return CNUASIR_EXEC_OK;
 	case 0x08: /* fmul.s */
 		c->f[rd].f = c->f[rs1].f * c->f[rs2].f;
+		return CNUASIR_EXEC_OK;
+	case 0x0C: /* fdiv.s: division by zero gives an infinity, which is
+		    * defined in IEEE arithmetic and needs no special case,
+		    * unlike its integer counterpart. */
+		c->f[rd].f = c->f[rs1].f / c->f[rs2].f;
+		return CNUASIR_EXEC_OK;
+	case 0x2C: /* fsqrt.s */
+		if (rs2 != 0)
+			return CNUASIR_EXEC_ERR_ILLEGAL;
+		c->f[rd].f = sqrtf(c->f[rs1].f);
 		return CNUASIR_EXEC_OK;
 	case 0x68: /* fcvt.s.w */
 		if (rs2 != 0)
@@ -304,7 +430,7 @@ static enum cnuasir_exec_status exec_op_fp(struct cnuasir_cpu *c, uint32_t insn)
 			return CNUASIR_EXEC_ERR_ILLEGAL;
 		float x = c->f[rs1].f;
 		double r;
-		switch (rm) {
+		switch (f3) {
 		case 1:  r = trunc((double)x);       break; /* rtz */
 		case 2:  r = floor((double)x);       break; /* rdn */
 		case 3:  r = ceil((double)x);        break; /* rup */

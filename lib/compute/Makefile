@@ -92,16 +92,25 @@ $(TARGET): $(OBJS)
 $(LOADER_AR): loader/loader.o
 	$(AR) rcs $@ $^
 
-scalar/scalar.o: scalar/scalar.c common/cnuas_compute_ops.h
+# Every backend translation unit includes the activation headers as well as
+# the ABI header. Listing only cnuas_compute_ops.h meant that editing an
+# activation kernel left a stale object in the archive while the shared
+# object was rebuilt, so the two disagreed and the conformance test failed
+# against code that was no longer in the tree.
+COMPUTE_HDRS := common/cnuas_compute_ops.h \
+                common/cnuas_activations_ref.h \
+                common/cnuas_activations_simd.h
+
+scalar/scalar.o: scalar/scalar.c $(COMPUTE_HDRS)
 	$(CC) $(SCALAR_CFLAGS) -c -o $@ $<
 
-x86_avx2/x86_avx2.o: x86_avx2/x86_avx2.c common/cnuas_compute_ops.h
+x86_avx2/x86_avx2.o: x86_avx2/x86_avx2.c $(COMPUTE_HDRS)
 	$(CC) $(AVX2_CFLAGS) -c -o $@ $<
 
-x86_avx512/x86_avx512.o: x86_avx512/x86_avx512.c common/cnuas_compute_ops.h
+x86_avx512/x86_avx512.o: x86_avx512/x86_avx512.c $(COMPUTE_HDRS)
 	$(CC) $(AVX512_CFLAGS) -c -o $@ $<
 
-loader/loader.o: loader/loader.c common/cnuas_compute_ops.h
+loader/loader.o: loader/loader.c $(COMPUTE_HDRS)
 	$(CC) $(LOADER_CFLAGS) -c -o $@ $<
 
 # The interpreter links the object parser from lib/cnuasir. It is
@@ -118,7 +127,7 @@ cnuasir/kernels.o: cnuasir/kernels.c $(CNUASIR_DEPS)
 	$(CC) $(CNUASIR_CFLAGS) -c -o $@ $<
 
 cnuasir/cnuasir_backend.o: cnuasir/cnuasir_backend.c $(CNUASIR_DEPS) \
-                           common/cnuas_compute_ops.h
+                           $(COMPUTE_HDRS)
 	$(CC) $(CNUASIR_CFLAGS) -c -o $@ $<
 
 cnuasir/cnuasir_object.o: ../cnuasir/cnuasir_object.c ../cnuasir/cnuasir.h
@@ -131,19 +140,19 @@ cnuasir/kernels.so.o: cnuasir/kernels.c $(CNUASIR_DEPS)
 	$(CC) $(CNUASIR_CFLAGS) $(SO_CFLAGS) -c -o $@ $<
 
 cnuasir/cnuasir_backend.so.o: cnuasir/cnuasir_backend.c $(CNUASIR_DEPS) \
-                              common/cnuas_compute_ops.h
+                              $(COMPUTE_HDRS)
 	$(CC) $(CNUASIR_CFLAGS) $(SO_CFLAGS) -c -o $@ $<
 
 cnuasir/cnuasir_object.so.o: ../cnuasir/cnuasir_object.c ../cnuasir/cnuasir.h
 	$(CC) $(CNUASIR_CFLAGS) $(SO_CFLAGS) -c -o $@ $<
 
-scalar/scalar.so.o: scalar/scalar.c common/cnuas_compute_ops.h
+scalar/scalar.so.o: scalar/scalar.c $(COMPUTE_HDRS)
 	$(CC) $(SCALAR_CFLAGS) $(SO_CFLAGS) -c -o $@ $<
 
-x86_avx2/x86_avx2.so.o: x86_avx2/x86_avx2.c common/cnuas_compute_ops.h
+x86_avx2/x86_avx2.so.o: x86_avx2/x86_avx2.c $(COMPUTE_HDRS)
 	$(CC) $(AVX2_CFLAGS) $(SO_CFLAGS) -c -o $@ $<
 
-x86_avx512/x86_avx512.so.o: x86_avx512/x86_avx512.c common/cnuas_compute_ops.h
+x86_avx512/x86_avx512.so.o: x86_avx512/x86_avx512.c $(COMPUTE_HDRS)
 	$(CC) $(AVX512_CFLAGS) $(SO_CFLAGS) -c -o $@ $<
 
 libcnuasrt-scalar.so: scalar/scalar.so.o

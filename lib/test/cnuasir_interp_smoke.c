@@ -114,6 +114,41 @@ static const struct enc_case g_enc_cases[] = {
 	{ 0, "vmerge.vvm v20, v21, v22, v0" },
 	{ 0, "vmv.x.s x22, v23" },
 	{ 0, "vfmv.f.s f10, v23" },
+
+	/* The scalar completion, roadmap 8.3a. These are the forms a
+	 * compiler needs and the hand written kernels never used, so
+	 * they are the ones most likely to be encoded wrongly and never
+	 * noticed. */
+	{ 0, "slti x5, x6, -3" },
+	{ 0, "sltiu x5, x6, 3" },
+	{ 0, "xori x5, x6, -1" },
+	{ 0, "ori x5, x6, 42" },
+	{ 0, "andi x5, x6, 255" },
+	{ 0, "srai x5, x6, 17" },
+	{ 0, "sll x7, x8, x9" },
+	{ 0, "slt x7, x8, x9" },
+	{ 0, "sltu x7, x8, x9" },
+	{ 0, "xor x7, x8, x9" },
+	{ 0, "srl x7, x8, x9" },
+	{ 0, "or x7, x8, x9" },
+	{ 0, "and x7, x8, x9" },
+	{ 0, "sra x7, x8, x9" },
+	{ 0, "divu x7, x8, x9" },
+	{ 0, "rem x7, x8, x9" },
+	{ 0, "remu x7, x8, x9" },
+	{ 0, "bltu x5, x6, . + 16" },
+	{ 0, "bgeu x5, x6, . + 16" },
+	{ 0, "fsub.s f1, f2, f3" },
+	{ 0, "fdiv.s f1, f2, f3" },
+	{ 0, "fsqrt.s f1, f2" },
+	{ 0, "fsgnj.s f1, f2, f3" },
+	{ 0, "fsgnjn.s f1, f2, f3" },
+	{ 0, "fsgnjx.s f1, f2, f3" },
+	{ 0, "fmin.s f1, f2, f3" },
+	{ 0, "fmax.s f1, f2, f3" },
+	{ 0, "fle.s x5, f2, f3" },
+	{ 0, "flt.s x5, f2, f3" },
+	{ 0, "feq.s x5, f2, f3" },
 };
 
 #define ENC_N ((int)(sizeof(g_enc_cases) / sizeof(g_enc_cases[0])))
@@ -167,6 +202,37 @@ static void fill_encoder_words(uint32_t *w)
 	w[i++] = cnir_vmerge_vvm(20, 21, 22);
 	w[i++] = cnir_vmv_x_s(22, 23);
 	w[i++] = cnir_vfmv_f_s(10, 23);
+
+	w[i++] = cnir_slti(5, 6, -3);
+	w[i++] = cnir_sltiu(5, 6, 3);
+	w[i++] = cnir_xori(5, 6, -1);
+	w[i++] = cnir_ori(5, 6, 42);
+	w[i++] = cnir_andi(5, 6, 255);
+	w[i++] = cnir_srai(5, 6, 17);
+	w[i++] = cnir_sll(7, 8, 9);
+	w[i++] = cnir_slt(7, 8, 9);
+	w[i++] = cnir_sltu(7, 8, 9);
+	w[i++] = cnir_xor(7, 8, 9);
+	w[i++] = cnir_srl(7, 8, 9);
+	w[i++] = cnir_or(7, 8, 9);
+	w[i++] = cnir_and(7, 8, 9);
+	w[i++] = cnir_sra(7, 8, 9);
+	w[i++] = cnir_divu(7, 8, 9);
+	w[i++] = cnir_rem(7, 8, 9);
+	w[i++] = cnir_remu(7, 8, 9);
+	w[i++] = cnir_bltu(5, 6, 16);
+	w[i++] = cnir_bgeu(5, 6, 16);
+	w[i++] = cnir_fsub_s(1, 2, 3);
+	w[i++] = cnir_fdiv_s(1, 2, 3);
+	w[i++] = cnir_fsqrt_s(1, 2);
+	w[i++] = cnir_fsgnj_s(1, 2, 3);
+	w[i++] = cnir_fsgnjn_s(1, 2, 3);
+	w[i++] = cnir_fsgnjx_s(1, 2, 3);
+	w[i++] = cnir_fmin_s(1, 2, 3);
+	w[i++] = cnir_fmax_s(1, 2, 3);
+	w[i++] = cnir_fle_s(5, 2, 3);
+	w[i++] = cnir_flt_s(5, 2, 3);
+	w[i++] = cnir_feq_s(5, 2, 3);
 }
 
 static int have_toolchain(void)
@@ -350,6 +416,259 @@ static void check_scalar_integer(void)
 		CHECK(RUN(c, w) == CNUASIR_EXEC_OK, "lui sign block failed");
 		CHECK((int64_t)c.x[5] == INT64_C(-2147483648),
 		      "lui did not sign extend");
+	}
+}
+
+/*
+ * The scalar completion added for roadmap 8.3a. Encoding agreement with
+ * the assembler, checked above, says nothing about whether the
+ * interpreter computes the right answer, so every new instruction is
+ * executed here as well. The cases lean on the edges that C leaves
+ * undefined or implementation defined, since those are where a plausible
+ * looking implementation is wrong.
+ */
+static void check_scalar_completion(void)
+{
+	uint8_t text[512];
+	struct cnuasir_cpu c;
+
+	{	/* Logical and shift, register forms. */
+		const uint32_t w[] = {
+			cnir_addi(5, 0, 0x5A),
+			cnir_addi(6, 0, 0x3C),
+			cnir_and(7, 5, 6),
+			cnir_or(8, 5, 6),
+			cnir_xor(9, 5, 6),
+			cnir_addi(10, 0, 4),
+			cnir_sll(11, 5, 10),
+			cnir_srl(12, 5, 10),
+		};
+		CHECK(RUN(c, w) == CNUASIR_EXEC_OK, "logical block failed");
+		CHECK(c.x[7] == (0x5A & 0x3C), "and wrong");
+		CHECK(c.x[8] == (0x5A | 0x3C), "or wrong");
+		CHECK(c.x[9] == (0x5A ^ 0x3C), "xor wrong");
+		CHECK(c.x[11] == 0x5A0, "sll wrong");
+		CHECK(c.x[12] == 0x5, "srl wrong");
+	}
+
+	{	/* Immediate forms. The immediate is sign extended, so
+		 * andi with -1 must preserve all 64 bits and xori with -1
+		 * must be a full width complement. */
+		const uint32_t w[] = {
+			cnir_addi(5, 0, -1),
+			cnir_andi(6, 5, -1),
+			cnir_xori(7, 5, -1),
+			cnir_ori(8, 0, 42),
+			cnir_andi(9, 5, 255),
+		};
+		CHECK(RUN(c, w) == CNUASIR_EXEC_OK, "immediate block failed");
+		CHECK(c.x[6] == UINT64_MAX, "andi sign extension wrong");
+		CHECK(c.x[7] == 0, "xori with -1 is not a complement");
+		CHECK(c.x[8] == 42, "ori wrong");
+		CHECK(c.x[9] == 255, "andi masking wrong");
+	}
+
+	{	/* Arithmetic shift right must fill with the sign bit.
+		 * Shifting a negative value right is implementation
+		 * defined in C, so this is the case an interpreter gets
+		 * wrong by writing the obvious expression. */
+		const uint32_t w[] = {
+			cnir_addi(5, 0, -256),
+			cnir_srai(6, 5, 4),
+			cnir_srli(7, 5, 4),
+			cnir_addi(8, 0, 4),
+			cnir_sra(9, 5, 8),
+		};
+		CHECK(RUN(c, w) == CNUASIR_EXEC_OK, "shift block failed");
+		CHECK((int64_t)c.x[6] == -16, "srai does not fill with sign");
+		CHECK(c.x[7] == 0x0FFFFFFFFFFFFFF0ULL,
+		      "srli must be logical, not arithmetic");
+		CHECK((int64_t)c.x[9] == -16, "sra does not fill with sign");
+	}
+
+	{	/* Set less than, signed against unsigned. -1 is less than 1
+		 * signed and greater unsigned, which is the whole point of
+		 * having both. */
+		const uint32_t w[] = {
+			cnir_addi(5, 0, -1),
+			cnir_addi(6, 0, 1),
+			cnir_slt(7, 5, 6),
+			cnir_sltu(8, 5, 6),
+			cnir_slti(9, 5, 1),
+			cnir_sltiu(10, 5, 1),
+			cnir_sltiu(11, 0, 1),
+		};
+		CHECK(RUN(c, w) == CNUASIR_EXEC_OK, "slt block failed");
+		CHECK(c.x[7] == 1, "slt wrong");
+		CHECK(c.x[8] == 0, "sltu treated the operand as signed");
+		CHECK(c.x[9] == 1, "slti wrong");
+		CHECK(c.x[10] == 0, "sltiu treated the operand as signed");
+		CHECK(c.x[11] == 1, "sltiu of zero against one is seqz");
+	}
+
+	{	/* Division and remainder, including the three cases RISC-V
+		 * defines and C leaves undefined. */
+		const uint32_t w[] = {
+			cnir_addi(5, 0, -7),
+			cnir_addi(6, 0, 2),
+			cnir_rem(7, 5, 6),
+			cnir_divu(8, 5, 6),
+			cnir_remu(9, 5, 6),
+			cnir_rem(10, 5, 0),
+			cnir_divu(11, 5, 0),
+			cnir_remu(12, 5, 0),
+		};
+		CHECK(RUN(c, w) == CNUASIR_EXEC_OK, "division block failed");
+		CHECK((int64_t)c.x[7] == -1,
+		      "rem must take the sign of the dividend");
+		CHECK(c.x[8] == (UINT64_MAX - 6) / 2,
+		      "divu treated the dividend as signed");
+		CHECK(c.x[9] == (UINT64_MAX - 6) % 2, "remu wrong");
+		CHECK((int64_t)c.x[10] == -7,
+		      "rem by zero must give the dividend");
+		CHECK(c.x[11] == UINT64_MAX, "divu by zero must give all ones");
+		CHECK(c.x[12] == (uint64_t)-7,
+		      "remu by zero must give the dividend");
+	}
+
+	{	/* Signed overflow: INT64_MIN / -1 and its remainder. Both
+		 * trap on x86 if handed to the host, so a passing result
+		 * here also proves the interpreter does not simply divide. */
+		const uint32_t w[] = {
+			cnir_addi(5, 0, 1),
+			cnir_slli(5, 5, 63),
+			cnir_addi(6, 0, -1),
+			cnir_div(7, 5, 6),
+			cnir_rem(8, 5, 6),
+		};
+		CHECK(RUN(c, w) == CNUASIR_EXEC_OK, "overflow block failed");
+		CHECK(c.x[7] == (uint64_t)INT64_MIN, "div overflow must wrap");
+		CHECK(c.x[8] == 0, "rem on overflow must be zero");
+	}
+
+	{	/* Unsigned branches. -1 is above 1 unsigned, so bltu must
+		 * not take a branch that bltu's signed twin would. */
+		const uint32_t w[] = {
+			cnir_addi(5, 0, -1),
+			cnir_addi(6, 0, 1),
+			cnir_addi(7, 0, 0),
+			cnir_bltu(5, 6, 8),
+			cnir_addi(7, 0, 1),
+			cnir_addi(8, 0, 0),
+			cnir_bgeu(5, 6, 8),
+			cnir_addi(8, 0, 1),
+		};
+		CHECK(RUN(c, w) == CNUASIR_EXEC_OK, "unsigned branch failed");
+		CHECK(c.x[7] == 1, "bltu treated the operands as signed");
+		CHECK(c.x[8] == 0, "bgeu treated the operands as signed");
+	}
+}
+
+/*
+ * The floating point completion. Sign injection and the comparisons are
+ * the interesting ones: both have NaN behaviour that a naive
+ * implementation gets wrong, and sign injection must not be written as
+ * arithmetic.
+ */
+static void check_float_completion(void)
+{
+	uint8_t text[512];
+	struct cnuasir_cpu c;
+	float in[4];
+
+	{	/* fsub, fdiv and fsqrt against known values. */
+		in[0] = 7.5f; in[1] = 2.5f;
+		const uint32_t w[] = {
+			cnir_flw(1, 0, 10),
+			cnir_flw(2, 4, 10),
+			cnir_fsub_s(3, 1, 2),
+			cnir_fdiv_s(4, 1, 2),
+			cnir_fsqrt_s(5, 2),
+			cnir_fmin_s(6, 1, 2),
+			cnir_fmax_s(7, 1, 2),
+		};
+		LOAD(c, w);
+		c.x[10] = (uint64_t)(uintptr_t)in;
+		CHECK(cnuasir_run(&c) == CNUASIR_EXEC_OK, "float block failed");
+		CHECK(c.f[3].f == 5.0f, "fsub wrong");
+		CHECK(c.f[4].f == 3.0f, "fdiv wrong");
+		CHECK(fabsf(c.f[5].f - sqrtf(2.5f)) < 1e-6f, "fsqrt wrong");
+		CHECK(c.f[6].f == 2.5f, "fmin wrong");
+		CHECK(c.f[7].f == 7.5f, "fmax wrong");
+	}
+
+	{	/* Sign injection, including a NaN source. fneg on a NaN
+		 * must flip the sign and leave the payload alone, which a
+		 * multiply by minus one does not guarantee. */
+		uint32_t nan_bits = 0x7FC00042u;   /* quiet NaN, payload 0x42 */
+		memcpy(&in[0], &nan_bits, 4);
+		in[1] = -3.0f;
+		in[2] = 5.0f;
+		const uint32_t w[] = {
+			cnir_flw(1, 0, 10),
+			cnir_flw(2, 4, 10),
+			cnir_flw(3, 8, 10),
+			cnir_fneg_s(4, 1),
+			cnir_fabs_s(5, 2),
+			cnir_fmv_s(6, 2),
+			cnir_fsgnj_s(7, 3, 2),
+			cnir_fsgnjx_s(8, 2, 2),
+		};
+		LOAD(c, w);
+		c.x[10] = (uint64_t)(uintptr_t)in;
+		CHECK(cnuasir_run(&c) == CNUASIR_EXEC_OK, "sign block failed");
+		CHECK(c.f[4].u == (nan_bits | 0x80000000u),
+		      "fneg must flip the sign of a NaN and keep the payload");
+		CHECK(c.f[5].f == 3.0f, "fabs wrong");
+		CHECK(c.f[6].f == -3.0f, "fmv wrong");
+		CHECK(c.f[7].f == -5.0f, "fsgnj must take the sign of rs2");
+		CHECK(c.f[8].f == 3.0f, "fsgnjx of a value with itself is fabs");
+	}
+
+	{	/* Comparisons write an integer register, and every one of
+		 * them is false when an operand is NaN, feq included. */
+		uint32_t nan_bits = 0x7FC00000u;
+		in[0] = 1.0f;
+		in[1] = 2.0f;
+		memcpy(&in[2], &nan_bits, 4);
+		const uint32_t w[] = {
+			cnir_flw(1, 0, 10),
+			cnir_flw(2, 4, 10),
+			cnir_flw(3, 8, 10),
+			cnir_flt_s(5, 1, 2),
+			cnir_fle_s(6, 1, 1),
+			cnir_feq_s(7, 1, 1),
+			cnir_flt_s(8, 3, 1),
+			cnir_fle_s(9, 3, 1),
+			cnir_feq_s(11, 3, 3),
+		};
+		LOAD(c, w);
+		c.x[10] = (uint64_t)(uintptr_t)in;
+		CHECK(cnuasir_run(&c) == CNUASIR_EXEC_OK, "compare failed");
+		CHECK(c.x[5] == 1, "flt wrong");
+		CHECK(c.x[6] == 1, "fle wrong");
+		CHECK(c.x[7] == 1, "feq wrong");
+		CHECK(c.x[8] == 0, "flt against NaN must be false");
+		CHECK(c.x[9] == 0, "fle against NaN must be false");
+		CHECK(c.x[11] == 0, "feq of NaN with itself must be false");
+	}
+
+	{	/* fmin and fmax follow IEEE minNum: a quiet NaN operand is
+		 * ignored rather than propagated. */
+		uint32_t nan_bits = 0x7FC00000u;
+		memcpy(&in[0], &nan_bits, 4);
+		in[1] = 4.0f;
+		const uint32_t w[] = {
+			cnir_flw(1, 0, 10),
+			cnir_flw(2, 4, 10),
+			cnir_fmin_s(3, 1, 2),
+			cnir_fmax_s(4, 1, 2),
+		};
+		LOAD(c, w);
+		c.x[10] = (uint64_t)(uintptr_t)in;
+		CHECK(cnuasir_run(&c) == CNUASIR_EXEC_OK, "minmax failed");
+		CHECK(c.f[3].f == 4.0f, "fmin must ignore a quiet NaN");
+		CHECK(c.f[4].f == 4.0f, "fmax must ignore a quiet NaN");
 	}
 }
 
@@ -954,6 +1273,8 @@ int main(void)
 
 	int ran_toolchain = check_encoder_against_assembler();
 	check_scalar_integer();
+	check_scalar_completion();
+	check_float_completion();
 	check_branches();
 	check_memory();
 	check_float_convert();

@@ -83,6 +83,41 @@ static inline uint32_t cnir_mulh(unsigned rd, unsigned rs1, unsigned rs2)
 { return cnir_r(0x33, rd, 1, rs1, rs2, 0x01); }
 static inline uint32_t cnir_div(unsigned rd, unsigned rs1, unsigned rs2)
 { return cnir_r(0x33, rd, 4, rs1, rs2, 0x01); }
+static inline uint32_t cnir_slti(unsigned rd, unsigned rs1, int32_t imm)
+{ return cnir_i(0x13, rd, 2, rs1, imm); }
+static inline uint32_t cnir_sltiu(unsigned rd, unsigned rs1, int32_t imm)
+{ return cnir_i(0x13, rd, 3, rs1, imm); }
+static inline uint32_t cnir_xori(unsigned rd, unsigned rs1, int32_t imm)
+{ return cnir_i(0x13, rd, 4, rs1, imm); }
+static inline uint32_t cnir_ori(unsigned rd, unsigned rs1, int32_t imm)
+{ return cnir_i(0x13, rd, 6, rs1, imm); }
+static inline uint32_t cnir_andi(unsigned rd, unsigned rs1, int32_t imm)
+{ return cnir_i(0x13, rd, 7, rs1, imm); }
+/* srai sets bit 10 of the immediate field, which is funct6 0b010000. */
+static inline uint32_t cnir_srai(unsigned rd, unsigned rs1, unsigned sh)
+{ return cnir_i(0x13, rd, 5, rs1, (int32_t)(CNIR_M(sh, 6) | (0x10u << 6))); }
+static inline uint32_t cnir_sll(unsigned rd, unsigned rs1, unsigned rs2)
+{ return cnir_r(0x33, rd, 1, rs1, rs2, 0x00); }
+static inline uint32_t cnir_slt(unsigned rd, unsigned rs1, unsigned rs2)
+{ return cnir_r(0x33, rd, 2, rs1, rs2, 0x00); }
+static inline uint32_t cnir_sltu(unsigned rd, unsigned rs1, unsigned rs2)
+{ return cnir_r(0x33, rd, 3, rs1, rs2, 0x00); }
+static inline uint32_t cnir_xor(unsigned rd, unsigned rs1, unsigned rs2)
+{ return cnir_r(0x33, rd, 4, rs1, rs2, 0x00); }
+static inline uint32_t cnir_srl(unsigned rd, unsigned rs1, unsigned rs2)
+{ return cnir_r(0x33, rd, 5, rs1, rs2, 0x00); }
+static inline uint32_t cnir_or(unsigned rd, unsigned rs1, unsigned rs2)
+{ return cnir_r(0x33, rd, 6, rs1, rs2, 0x00); }
+static inline uint32_t cnir_and(unsigned rd, unsigned rs1, unsigned rs2)
+{ return cnir_r(0x33, rd, 7, rs1, rs2, 0x00); }
+static inline uint32_t cnir_sra(unsigned rd, unsigned rs1, unsigned rs2)
+{ return cnir_r(0x33, rd, 5, rs1, rs2, 0x20); }
+static inline uint32_t cnir_divu(unsigned rd, unsigned rs1, unsigned rs2)
+{ return cnir_r(0x33, rd, 5, rs1, rs2, 0x01); }
+static inline uint32_t cnir_rem(unsigned rd, unsigned rs1, unsigned rs2)
+{ return cnir_r(0x33, rd, 6, rs1, rs2, 0x01); }
+static inline uint32_t cnir_remu(unsigned rd, unsigned rs1, unsigned rs2)
+{ return cnir_r(0x33, rd, 7, rs1, rs2, 0x01); }
 static inline uint32_t cnir_lui(unsigned rd, uint32_t imm20)
 { return 0x37u | (CNIR_M(rd, 5) << 7) | (CNIR_M(imm20, 20) << 12); }
 static inline uint32_t cnir_lw(unsigned rd, int32_t imm, unsigned rs1)
@@ -95,6 +130,10 @@ static inline uint32_t cnir_bne(unsigned rs1, unsigned rs2, int32_t off)
 { return cnir_b(0x63, 1, rs1, rs2, off); }
 static inline uint32_t cnir_blt(unsigned rs1, unsigned rs2, int32_t off)
 { return cnir_b(0x63, 4, rs1, rs2, off); }
+static inline uint32_t cnir_bltu(unsigned rs1, unsigned rs2, int32_t off)
+{ return cnir_b(0x63, 6, rs1, rs2, off); }
+static inline uint32_t cnir_bgeu(unsigned rs1, unsigned rs2, int32_t off)
+{ return cnir_b(0x63, 7, rs1, rs2, off); }
 static inline uint32_t cnir_bge(unsigned rs1, unsigned rs2, int32_t off)
 { return cnir_b(0x63, 5, rs1, rs2, off); }
 
@@ -130,6 +169,40 @@ static inline uint32_t cnir_fadd_s(unsigned fd, unsigned fs1, unsigned fs2)
 { return cnir_r(0x53, fd, CNIR_RM_DYN, fs1, fs2, 0x00); }
 static inline uint32_t cnir_fmul_s(unsigned fd, unsigned fs1, unsigned fs2)
 { return cnir_r(0x53, fd, CNIR_RM_DYN, fs1, fs2, 0x08); }
+static inline uint32_t cnir_fsub_s(unsigned fd, unsigned fs1, unsigned fs2)
+{ return cnir_r(0x53, fd, CNIR_RM_DYN, fs1, fs2, 0x04); }
+static inline uint32_t cnir_fdiv_s(unsigned fd, unsigned fs1, unsigned fs2)
+{ return cnir_r(0x53, fd, CNIR_RM_DYN, fs1, fs2, 0x0C); }
+static inline uint32_t cnir_fsqrt_s(unsigned fd, unsigned fs1)
+{ return cnir_r(0x53, fd, CNIR_RM_DYN, fs1, 0, 0x2C); }
+/* The sign injection group. funct3 selects the mode and is not a
+ * rounding mode, so CNIR_RM_DYN must not appear in any of these. */
+static inline uint32_t cnir_fsgnj_s(unsigned fd, unsigned fs1, unsigned fs2)
+{ return cnir_r(0x53, fd, 0, fs1, fs2, 0x10); }
+static inline uint32_t cnir_fsgnjn_s(unsigned fd, unsigned fs1, unsigned fs2)
+{ return cnir_r(0x53, fd, 1, fs1, fs2, 0x10); }
+static inline uint32_t cnir_fsgnjx_s(unsigned fd, unsigned fs1, unsigned fs2)
+{ return cnir_r(0x53, fd, 2, fs1, fs2, 0x10); }
+/* fmv.s, fneg.s and fabs.s are the assembler's names for a sign
+ * injection with both sources equal. */
+static inline uint32_t cnir_fmv_s(unsigned fd, unsigned fs1)
+{ return cnir_fsgnj_s(fd, fs1, fs1); }
+static inline uint32_t cnir_fneg_s(unsigned fd, unsigned fs1)
+{ return cnir_fsgnjn_s(fd, fs1, fs1); }
+static inline uint32_t cnir_fabs_s(unsigned fd, unsigned fs1)
+{ return cnir_fsgnjx_s(fd, fs1, fs1); }
+static inline uint32_t cnir_fmin_s(unsigned fd, unsigned fs1, unsigned fs2)
+{ return cnir_r(0x53, fd, 0, fs1, fs2, 0x14); }
+static inline uint32_t cnir_fmax_s(unsigned fd, unsigned fs1, unsigned fs2)
+{ return cnir_r(0x53, fd, 1, fs1, fs2, 0x14); }
+/* The comparisons write an integer register, so rd names an x register
+ * rather than an f register. */
+static inline uint32_t cnir_fle_s(unsigned rd, unsigned fs1, unsigned fs2)
+{ return cnir_r(0x53, rd, 0, fs1, fs2, 0x50); }
+static inline uint32_t cnir_flt_s(unsigned rd, unsigned fs1, unsigned fs2)
+{ return cnir_r(0x53, rd, 1, fs1, fs2, 0x50); }
+static inline uint32_t cnir_feq_s(unsigned rd, unsigned fs1, unsigned fs2)
+{ return cnir_r(0x53, rd, 2, fs1, fs2, 0x50); }
 static inline uint32_t cnir_fcvt_s_w(unsigned fd, unsigned rs1)
 { return cnir_r(0x53, fd, CNIR_RM_DYN, rs1, 0, 0x68); }
 static inline uint32_t cnir_fcvt_w_s(unsigned rd, unsigned fs1, unsigned rm)
