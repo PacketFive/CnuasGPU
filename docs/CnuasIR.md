@@ -507,8 +507,6 @@ software stack is blocked on this section.
    interpreter), or (b) add a `gridDim`/`blockIdx` concept to CnuasIR.
    Defer (b) to Phase 7.
 
-6. **FPGA encoding compatibility.** The PolarFire fabric (Phase 6.5)
-   will likely not implement a full RVV decoder in v0.1 - instead it
-   accepts a compiled "macro-op" stream produced by a host-side CnuasIR →
-   FPGA-bitstream translator. The `.cnuasir` source remains the same;
-   only the back-end changes. Discussed in `CnuasGPU_FPGA_PolarFire.md`.
+6. **FPGA encoding compatibility.** A future hardware backend may lower
+   validated CnuasIR objects to a device-specific execution format. The
+   implementation and bring-up details are outside this software-only release.

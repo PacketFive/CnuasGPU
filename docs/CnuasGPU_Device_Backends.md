@@ -245,28 +245,11 @@ Up to 16 host arenas per process. `mmap` returns an interior pointer
 rather than a fresh mapping, so it must not be passed to the OS `munmap`;
 `cnuasdev_munmap` recognises it and does nothing.
 
-### 3.3 `pcie_fpga`- PolarFire SoC Icicle Kit (Phase 6.5)
+### 3.3 Planned FPGA device backend
 
-This backend runs on the **host** Linux system where the PolarFire SoC FPGA
-is physically attached via PCIe. The FPGA fabric implements the CnuasGPU
-device interface (BAR0 register file, BAR1 block RAM, MSI). From the host
-kernel's perspective, the device appears as a PCIe endpoint with
-vendor/device IDs `1AF4:10F1`- identical to the QEMU emulation.
-
-Because the PCIe device presents the same BARs, **`cnuasgpu.ko` does not change**
-for PolarFire. The driver probes the same device IDs; the only difference is
-that accesses now cross the PCIe bus to FPGA logic instead of to QEMU's memory
-region callbacks.
-
-The `pcie_fpga` libcnuasdev backend is therefore identical to `chardev` in
-implementation - the distinction is only conceptual (for documentation and
-for the `CNUAS_DCAP_FPGA_FABRIC` capability bit set by the FPGA design).
-
-Future extension: if the FPGA adds DMA engines or compute doorbells that
-bypass the ioctl path, a specialised `pcie_fpga` backend with those fast
-paths will be added (while keeping `chardev` as the fallback).
-
-See `CnuasGPU_FPGA_PolarFire.md` for the FPGA design.
+A future FPGA deployment may implement the same public device ABI over a
+physical PCIe endpoint. Its implementation, identities and bring-up details
+are intentionally outside this software-only release.
 
 ### 3.5 `hostdev`, `/dev/cnuasgpu_hostN` with no PCI function
 
@@ -373,7 +356,6 @@ devices/
     libcnuasdev-host.so          # in-process anon-mmap arena
     host.c
     Makefile
-  pcie_fpga/               # Phase 6.5+; currently a stub
     stub.c
     Makefile
 ```

@@ -63,6 +63,3 @@ peermem/test/peermem_abi_smoke
 peermem/test/peermem_api_smoke
 peermem/test/peermem_lifetime_smoke
 
-# FPGA simulation artefacts: generated vectors, testbench binaries, logs
-fpga/build/
-fpga/libero/

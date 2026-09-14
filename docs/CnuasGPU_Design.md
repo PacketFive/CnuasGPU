@@ -348,7 +348,6 @@ UVM, RT cores, video codecs, MIG, confidential compute deferred to v2.
 ```
 src/
   cnuasgpu/
-    qemu/                      # QEMU device source (lives in qemu/hw/misc/ via submodule fork)
     driver/                    # cnuasgpu.ko Linux module
     runtime/                   # libcnuasrt.so, libcnuasdev.so
     compiler/                  # cnuascc wrapper, CnuasIR backend (LLVM)

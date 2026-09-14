@@ -21,7 +21,6 @@ for the architecture spec.
 | `peermem/` | `cnuas-peermem`: export device memory as a dma-buf and register it with an RDMA provider. See [`peermem/README.md`](peermem/README.md) |
 | `scripts/` | `run-smoke-vm.sh` and `run-hostdev-vm.sh`, which run the device-dependent smoke tests in a throwaway guest |
 | `tools/cnuassmi/` | `nvidia-smi`-equivalent CLI |
-| `qemu/` | Submodule: [PacketFive/qemu](https://github.com/PacketFive/qemu) - fork of upstream QEMU containing the CnuasGPU PCIe device (`hw/misc/cnuasgpu.c`) |
 | `docs/` | Design document |
 
 ## Component guides and examples
@@ -40,15 +39,9 @@ make check                    # existing host suite plus the examples
 ## Quick build
 
 ```sh
-# Get sources + qemu submodule
-git clone --recurse-submodules git@github.com:PacketFive/CnuasGPU.git
+# Get the public software stack
+git clone git@github.com:PacketFive/CnuasGPU.git
 cd CnuasGPU
-
-# Build QEMU with CnuasGPU device
-cd qemu
-./configure --target-list=x86_64-softmmu --enable-kvm
-ninja -C build qemu-system-x86_64
-cd ..
 
 # Build both kernel modules (against your host kernel headers)
 make -C driver KDIR=/lib/modules/$(uname -r)/build
@@ -152,9 +145,7 @@ If nothing is found, `cnuasInit()` fails with
 
 ## Versioning
 
-CnuasGPU follows semver. The `qemu/` submodule is pinned to a tag in
-`PacketFive/qemu` of the form `cnuas-qemu-vX.Y.Z`; the tag advances in
-lockstep with breaking device-interface changes.
+CnuasGPU follows semantic versioning. Device-model integration is versioned separately until its upstream identity is accepted.
 
 ## License
 
