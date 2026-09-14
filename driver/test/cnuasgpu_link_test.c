@@ -15,39 +15,16 @@
 
 #include "cnuasgpu.h"
 
-#pragma pack(push, 1)
-struct cnuaslink_hdr {
-	uint16_t magic;
-	uint8_t  version;
-	uint8_t  type;
-	uint16_t src_gpu;
-	uint16_t dst_gpu;
-	uint32_t length;
-};
-#pragma pack(pop)
-
-#define CNUASLINK_MAGIC 0x484C
-#define CNUASLINK_VER 1
-#define CNUASLINK_TYPE_DATA 0x01
-#define CNUASLINK_TYPE_DISCOVERY 0x06
-
-static int build_frame(uint8_t *buf, size_t cap, uint8_t type,
-                       uint16_t src, uint16_t dst,
-                       const void *payload, size_t plen)
-{
-	if (sizeof(struct cnuaslink_hdr) + plen > cap)
-		return -1;
-	struct cnuaslink_hdr *h = (struct cnuaslink_hdr *)buf;
-	h->magic = CNUASLINK_MAGIC;
-	h->version = CNUASLINK_VER;
-	h->type = type;
-	h->src_gpu = src;
-	h->dst_gpu = dst;
-	h->length = (uint32_t)plen;
-	if (plen)
-		memcpy(buf + sizeof(*h), payload, plen);
-	return (int)(sizeof(*h) + plen);
-}
+/*
+ * The frame layout used to be hand copied into this file. It now comes
+ * from lib/libcnuasdev, so there is one restatement of the CnuasLink
+ * wire format in this repository rather than two, and the one that
+ * remains is covered by lib/test/cnuaslink_frame_smoke.c. Build with:
+ *
+ *   cc -I.. -I../../lib/libcnuasdev -o cnuasgpu_link_test \
+ *      cnuasgpu_link_test.c ../../lib/libcnuasdev/cnuaslink_frame.c
+ */
+#include "cnuaslink_frame.h"
 
 int main(int argc, char **argv)
 {
@@ -70,9 +47,12 @@ int main(int argc, char **argv)
 	uint8_t buf[1024];
 	int n;
 
-	/* DISCOVERY */
-	n = build_frame(buf, sizeof(buf), CNUASLINK_TYPE_DISCOVERY, my_gpu, 0,
-	                NULL, 0);
+	/* DISCOVERY. The switch consumes these to learn a route back to
+	 * us and never forwards them, hence dst 0. */
+	n = (int)cnuaslink_frame_encode(buf, sizeof(buf),
+	                                CNUASLINK_TYPE_DISCOVERY, my_gpu, 0,
+	                                NULL, 0);
+	if (n < 0) { fprintf(stderr, "encode discovery failed: %d\n", n); return 1; }
 	struct cnuasgpu_link_xfer tx = {
 		.user_ptr = (uintptr_t)buf, .size = (uint32_t)n,
 	};
@@ -83,8 +63,10 @@ int main(int argc, char **argv)
 
 	/* DATA broadcast */
 	const char *msg = "hello-from-cnuasgpu";
-	n = build_frame(buf, sizeof(buf), CNUASLINK_TYPE_DATA, my_gpu, 0xFFFF,
-	                msg, strlen(msg));
+	n = (int)cnuaslink_frame_encode(buf, sizeof(buf), CNUASLINK_TYPE_DATA,
+	                                my_gpu, CNUASLINK_GPU_BROADCAST,
+	                                msg, strlen(msg));
+	if (n < 0) { fprintf(stderr, "encode data failed: %d\n", n); return 1; }
 	tx.user_ptr = (uintptr_t)buf;
 	tx.size = (uint32_t)n;
 	if (ioctl(fd, CNUASGPU_IOC_LINK_SEND, &tx) < 0) {

@@ -65,6 +65,16 @@ static size_t make_object(uint8_t *buf, uint32_t arg_count)
 
 int main(void)
 {
+	/*
+	 * This binary tests what the API does with no device behind it, so
+	 * it has to say so. Since the device layer began selecting the host
+	 * arena automatically when no character device node is present, the
+	 * absence of a device is no longer the ambient default and an
+	 * assertion that depends on it has to state the requirement rather
+	 * than inherit it. Not overwritten, so a caller that deliberately
+	 * runs this binary against a device still gets one.
+	 */
+	setenv("CNUAS_DEVICE_BACKEND", "device", 0);
 	uint8_t obj[HDR + 4];
 	size_t n = make_object(obj, 2);
 	cnuasModule_t m = NULL;

@@ -16,8 +16,12 @@ int main(void)
 	CHECK(cnuasGetDeviceCount(&n));
 	printf("device count: %d\n", n);
 	if (n < 2) {
+		/* 77, not 2: the gate is absent rather than the test having
+		 * failed, and that is the code the harness treats as a skip.
+		 * The host backend presents a single device, so this is the
+		 * ordinary outcome outside a multi device guest. */
 		fprintf(stderr, "this test needs >= 2 CnuasGPU devices\n");
-		return 2;
+		return 77;
 	}
 
 	for (int i = 0; i < n; i++) {

@@ -232,6 +232,15 @@ int main(int argc, char **argv)
 	check_one(dir, "avx2");
 	check_one(dir, "avx512");
 #endif
+	/*
+	 * The interpreter reports itself unusable unless it was asked for
+	 * by name, so ordinarily only its vtable is checked here. Running
+	 * this test with CNUAS_COMPUTE_BACKEND=cnuasir puts its kernels
+	 * through the same numerical comparison as every other backend,
+	 * which is the point of implementing them in CnuasIR rather than
+	 * in C.
+	 */
+	check_one(dir, "cnuasir");
 
 	printf("\n%s\n", g_fail ? "FAILED" : "OK");
 	return g_fail ? 1 : 0;
