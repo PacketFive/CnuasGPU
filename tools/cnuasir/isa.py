@@ -315,10 +315,21 @@ def _decode_store_fp(insn, offset):
 # --------------------------------------------------------------------------
 _OP_ALU = {
     (0b000, 0b0000000): "add",
+    (0b001, 0b0000000): "sll",
+    (0b010, 0b0000000): "slt",
+    (0b011, 0b0000000): "sltu",
+    (0b100, 0b0000000): "xor",
+    (0b101, 0b0000000): "srl",
+    (0b110, 0b0000000): "or",
+    (0b111, 0b0000000): "and",
     (0b000, 0b0100000): "sub",
+    (0b101, 0b0100000): "sra",
     (0b000, 0b0000001): "mul",
     (0b001, 0b0000001): "mulh",
     (0b100, 0b0000001): "div",
+    (0b101, 0b0000001): "divu",
+    (0b110, 0b0000001): "rem",
+    (0b111, 0b0000001): "remu",
 }
 
 
@@ -338,9 +349,13 @@ def _decode_op_imm(insn, offset):
     rd = _x((insn >> 7) & 0x1F)
     rs1 = _x((insn >> 15) & 0x1F)
 
-    if funct3 == 0b000:
+    _IMM_ALU = {0b000: "addi", 0b010: "slti", 0b011: "sltiu",
+                0b100: "xori", 0b110: "ori", 0b111: "andi"}
+
+    name = _IMM_ALU.get(funct3)
+    if name is not None:
         imm = _sign_extend((insn >> 20) & 0xFFF, 12)
-        return Insn("addi", "%s,%s,%d" % (rd, rs1, imm), insn, offset)
+        return Insn(name, "%s,%s,%d" % (rd, rs1, imm), insn, offset)
 
     # RV64 shifts take a 6-bit amount, so the discriminating field is
     # funct6 rather than funct7.
@@ -350,10 +365,13 @@ def _decode_op_imm(insn, offset):
         return Insn("slli", "%s,%s,0x%x" % (rd, rs1, shamt), insn, offset)
     if funct3 == 0b101 and funct6 == 0:
         return Insn("srli", "%s,%s,0x%x" % (rd, rs1, shamt), insn, offset)
+    if funct3 == 0b101 and funct6 == 0b010000:
+        return Insn("srai", "%s,%s,0x%x" % (rd, rs1, shamt), insn, offset)
     return None
 
 
-_BRANCH = {0b000: "beq", 0b001: "bne", 0b100: "blt", 0b101: "bge"}
+_BRANCH = {0b000: "beq", 0b001: "bne", 0b100: "blt", 0b101: "bge",
+           0b110: "bltu", 0b111: "bgeu"}
 
 
 def _decode_branch(insn, offset):
@@ -412,6 +430,21 @@ def _decode_store(insn, offset):
 _ROUND = {0: "rne", 1: "rtz", 2: "rdn", 3: "rup", 4: "rmm", 7: None}
 
 
+# funct7 values whose funct3 field selects a mode rather than a rounding
+# mode. They must be decoded before the rounding mode is validated,
+# because fsgnjx.s and feq.s use selector 2, which is also rdn.
+_FP_SGNJ = {0: "fsgnj.s", 1: "fsgnjn.s", 2: "fsgnjx.s"}
+_FP_MINMAX = {0: "fmin.s", 1: "fmax.s"}
+_FP_CMP = {0: "fle.s", 1: "flt.s", 2: "feq.s"}
+
+_FP_ARITH = {
+    0b0000000: "fadd.s",
+    0b0000100: "fsub.s",
+    0b0001000: "fmul.s",
+    0b0001100: "fdiv.s",
+}
+
+
 def _decode_op_fp(insn, offset):
     funct7 = (insn >> 25) & 0x7F
     rd = (insn >> 7) & 0x1F
@@ -419,16 +452,37 @@ def _decode_op_fp(insn, offset):
     rs2 = (insn >> 20) & 0x1F
     rm = (insn >> 12) & 7
 
+    if funct7 == 0b0010000:
+        name = _FP_SGNJ.get(rm)
+        if name is None:
+            return None
+        return Insn(name, "%s,%s,%s" % (_f(rd), _f(rs1), _f(rs2)),
+                    insn, offset)
+    if funct7 == 0b0010100:
+        name = _FP_MINMAX.get(rm)
+        if name is None:
+            return None
+        return Insn(name, "%s,%s,%s" % (_f(rd), _f(rs1), _f(rs2)),
+                    insn, offset)
+    if funct7 == 0b1010000:
+        # The comparisons write an integer register, so rd is an x name.
+        name = _FP_CMP.get(rm)
+        if name is None:
+            return None
+        return Insn(name, "%s,%s,%s" % (_x(rd), _f(rs1), _f(rs2)),
+                    insn, offset)
+
     if rm not in _ROUND:
         return None
     suffix = "" if _ROUND[rm] is None else "," + _ROUND[rm]
 
-    if funct7 == 0b0000000:
-        return Insn("fadd.s", "%s,%s,%s%s" % (_f(rd), _f(rs1), _f(rs2),
-                                              suffix), insn, offset)
-    if funct7 == 0b0001000:
-        return Insn("fmul.s", "%s,%s,%s%s" % (_f(rd), _f(rs1), _f(rs2),
-                                              suffix), insn, offset)
+    name = _FP_ARITH.get(funct7)
+    if name is not None:
+        return Insn(name, "%s,%s,%s%s" % (_f(rd), _f(rs1), _f(rs2),
+                                          suffix), insn, offset)
+    if funct7 == 0b0101100 and rs2 == 0:
+        return Insn("fsqrt.s", "%s,%s%s" % (_f(rd), _f(rs1), suffix),
+                    insn, offset)
     if funct7 == 0b1101000 and rs2 == 0:
         return Insn("fcvt.s.w", "%s,%s%s" % (_f(rd), _x(rs1), suffix),
                     insn, offset)

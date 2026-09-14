@@ -23,7 +23,13 @@ import argparse
 import os
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+_HERE = os.path.dirname(os.path.abspath(__file__))
+
+# In the source tree the package sits beside this script. Once installed the
+# script is in <prefix>/bin and the package in <prefix>/lib/cnuas, so both
+# places are searched and the source tree wins when it is present.
+sys.path.insert(0, os.path.join(os.path.dirname(_HERE), "lib", "cnuas"))
+sys.path.insert(0, _HERE)
 
 from cnuasir import isa, objfmt  # noqa: E402
 

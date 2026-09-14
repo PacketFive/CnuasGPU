@@ -273,9 +273,12 @@ OUT_OF_SCOPE = [
     (0x0205f087, "vle64.v, SEW other than 32"),
     (0x0225e087, "a segment load"),
     (0x0e05e087, "an indexed load, gather"),
-    (0x02b575b3, "remu, not in the M subset"),
-    (0x00c5c533, "xor, not in the integer subset"),
-    (0x18c5f553, "fdiv.s, not in the F subset"),
+    (0x0013029b, "addiw, the RV64 word forms are out of scope"),
+    (0x00833283, "ld, only lw is in the subset"),
+    (0x00533423, "sd, only sw is in the subset"),
+    (0x00001297, "auipc, no pc relative addressing"),
+    (0x203170c3, "fmadd.s, the fused scalar forms are out of scope"),
+    (0x0063a2af, "amoadd.w, the A extension is out of scope"),
     (0x8621a0d7, "vdiv.vv, not in the vector subset"),
     (0x322180d7, "vrgather.vv, explicitly out of scope"),
     (0x010675d7, "vsetvli asking for tu,mu rather than ta,ma"),
@@ -413,6 +416,35 @@ CORPUS = """
  fcvt.w.s a0,fa1
  jalr zero,0(ra)
  jalr ra,16(a0)
+ slti a0,a1,-3
+ sltiu a0,a1,3
+ xori a0,a1,-1
+ ori a0,a1,42
+ andi a0,a1,255
+ srai t0,t1,0x11
+ srai t0,t1,0x3f
+ sll a0,a1,a2
+ slt a0,a1,a2
+ sltu a0,a1,a2
+ xor a0,a1,a2
+ srl a0,a1,a2
+ or a0,a1,a2
+ and a0,a1,a2
+ sra a0,a1,a2
+ divu a0,a1,a2
+ rem a0,a1,a2
+ remu a0,a1,a2
+ fsub.s fa0,fa1,fa2
+ fdiv.s fa0,fa1,fa2
+ fsqrt.s fa0,fa1
+ fsgnj.s fa0,fa1,fa2
+ fsgnjn.s fa0,fa1,fa2
+ fsgnjx.s fa0,fa1,fa2
+ fmin.s fa0,fa1,fa2
+ fmax.s fa0,fa1,fa2
+ fle.s a0,fa1,fa2
+ flt.s a0,fa1,fa2
+ feq.s a0,fa1,fa2
 """
 
 
@@ -590,7 +622,7 @@ def test_tools_end_to_end():
         # the packer, not quietly wrapped.
         bad_raw = os.path.join(tmp, "bad.bin")
         with open(bad_raw, "wb") as fh:
-            fh.write(VALID_CODE + (0x00c5c533).to_bytes(4, "little"))
+            fh.write(VALID_CODE + (0x00533423).to_bytes(4, "little"))
         r = _run_tool("cnuasir-pack.py", ["--args", "0", bad_raw,
                                           os.path.join(tmp, "bad.cnuasir")])
         check(r.returncode == 1, "pack refuses an out of scope instruction")
