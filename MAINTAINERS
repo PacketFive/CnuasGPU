@@ -1,0 +1,47 @@
+CnuasGPU maintainership
+=======================
+
+Field definitions
+-----------------
+
+M: Maintainer with merge and release responsibility
+R: Reviewer or GitHub review team
+W: Project or documentation website
+T: Source repository
+F: Maintained file or directory pattern
+
+CNUASGPU PROJECT
+M: Weqaar Janjua <weqaar.janjua@packetfive.com>
+R: @weqaar
+W: https://cnuas.io/
+T: https://github.com/PacketFive/CnuasGPU.git
+F: *
+
+CNUASGPU DRIVER AND DEVICE INTERFACE
+M: Weqaar Janjua <weqaar.janjua@packetfive.com>
+R: @weqaar
+F: driver/
+F: include/
+F: peermem/
+
+CNUASGPU RUNTIME AND LIBRARIES
+M: Weqaar Janjua <weqaar.janjua@packetfive.com>
+R: @weqaar
+F: lib/
+
+CNUASGPU COMPILER AND IR
+M: Weqaar Janjua <weqaar.janjua@packetfive.com>
+R: @weqaar
+F: compiler/
+
+CNUASGPU TOOLS AND EXAMPLES
+M: Weqaar Janjua <weqaar.janjua@packetfive.com>
+R: @weqaar
+F: examples/
+F: scripts/
+F: tools/
+
+CNUASGPU DOCUMENTATION AND RFCs
+M: Weqaar Janjua <weqaar.janjua@packetfive.com>
+R: @weqaar
+F: docs/
