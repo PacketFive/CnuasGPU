@@ -29,8 +29,21 @@
 #define CNUASGPU_SUBVENDOR_ID		0x1af4
 #define CNUASGPU_SUBSYSTEM_ID		0x1100
 #define CNUASGPU_REVISION		1
+#define CNUASGPU_FW_VERSION		0x00010000	/* 0.1.0 */
 
+#define CNUASGPU_BAR0_SIZE		(64 * 1024)
 #define CNUASGPU_POLL_MS		1000
+
+#define REG_VENDOR_ID			0x000
+#define REG_DEVICE_ID			0x004
+#define REG_REVISION			0x008
+#define REG_FW_VERSION			0x00c
+#define REG_GPU_ID			0x010
+#define REG_SM_COUNT			0x014
+#define REG_LANES_PER_SM		0x018
+#define REG_TENSOR_SIZE			0x01c
+#define REG_IRQ_STATUS			0x100
+#define REG_IRQ_MASK			0x104
 
 /* PCIe link: 32 GT/s (Gen5), x16 */
 #define CNUASGPU_LINK_SPEED		5
@@ -39,6 +52,14 @@
 
 struct cnuasgpu {
 	vfu_ctx_t *vfu;
+
+	uint32_t gpu_id;
+	uint32_t sm_count;
+	uint32_t lanes_per_sm;
+	uint32_t tensor_size;
+
+	uint32_t irq_status;
+	uint32_t irq_mask;
 };
 
 static volatile sig_atomic_t stop;
@@ -54,6 +75,88 @@ static void log_cb(vfu_ctx_t *vfu, int level, const char *msg)
 	(void)vfu;
 	fprintf(stderr, "cnuasgpu-vfu: %s%s\n",
 		level <= LOG_ERR ? "error: " : "", msg);
+}
+
+static uint32_t bar0_read(struct cnuasgpu *g, loff_t offset)
+{
+	switch (offset) {
+	case REG_VENDOR_ID:
+		return CNUASGPU_VENDOR_ID;
+	case REG_DEVICE_ID:
+		return CNUASGPU_DEVICE_ID;
+	case REG_REVISION:
+		return CNUASGPU_REVISION;
+	case REG_FW_VERSION:
+		return CNUASGPU_FW_VERSION;
+	case REG_GPU_ID:
+		return g->gpu_id;
+	case REG_SM_COUNT:
+		return g->sm_count;
+	case REG_LANES_PER_SM:
+		return g->lanes_per_sm;
+	case REG_TENSOR_SIZE:
+		return g->tensor_size;
+	case REG_IRQ_STATUS:
+		return g->irq_status;
+	case REG_IRQ_MASK:
+		return g->irq_mask;
+	default:
+		vfu_log(g->vfu, LOG_DEBUG, "read from unknown register 0x%llx",
+			(unsigned long long)offset);
+		return 0;
+	}
+}
+
+static void bar0_write(struct cnuasgpu *g, loff_t offset, uint32_t value)
+{
+	switch (offset) {
+	case REG_IRQ_STATUS:
+		g->irq_status &= ~value;
+		break;
+	case REG_IRQ_MASK:
+		g->irq_mask = value;
+		break;
+	default:
+		vfu_log(g->vfu, LOG_DEBUG, "write to unknown register 0x%llx",
+			(unsigned long long)offset);
+		break;
+	}
+}
+
+static ssize_t bar0_access(vfu_ctx_t *vfu, char *buf, size_t count,
+			   loff_t offset, bool is_write)
+{
+	struct cnuasgpu *g = vfu_get_private(vfu);
+	uint32_t value;
+
+	if (count != sizeof(value) || offset % sizeof(value)) {
+		vfu_log(vfu, LOG_ERR, "unsupported %zu-byte access at 0x%llx",
+			count, (unsigned long long)offset);
+		errno = EINVAL;
+		return -1;
+	}
+
+	if (is_write) {
+		memcpy(&value, buf, sizeof(value));
+		bar0_write(g, offset, value);
+	} else {
+		value = bar0_read(g, offset);
+		memcpy(buf, &value, sizeof(value));
+	}
+	return count;
+}
+
+static void gpu_reset_regs(struct cnuasgpu *g)
+{
+	g->irq_status = 0;
+	g->irq_mask = 0;
+}
+
+static int reset_cb(vfu_ctx_t *vfu, vfu_reset_type_t type)
+{
+	vfu_log(vfu, LOG_INFO, "reset (type %d)", type);
+	gpu_reset_regs(vfu_get_private(vfu));
+	return 0;
 }
 
 static void setup_pci(struct cnuasgpu *g)
@@ -87,6 +190,27 @@ static void setup_pci(struct cnuasgpu *g)
 	memcpy(raw + PCI_EXP_LNKCAP, &lnkcap, sizeof(lnkcap));
 	memcpy(raw + PCI_EXP_LNKSTA, &lnksta, sizeof(lnksta));
 	memcpy(raw + PCI_EXP_LNKCAP2, &lnkcap2, sizeof(lnkcap2));
+
+	if (vfu_setup_region(g->vfu, VFU_PCI_DEV_BAR0_REGION_IDX,
+			     CNUASGPU_BAR0_SIZE, bar0_access,
+			     VFU_REGION_FLAG_RW | VFU_REGION_FLAG_MEM,
+			     NULL, 0, -1, 0) < 0)
+		err(EXIT_FAILURE, "set up BAR0");
+
+	if (vfu_setup_device_reset_cb(g->vfu, reset_cb) < 0)
+		err(EXIT_FAILURE, "set up reset callback");
+}
+
+static uint32_t parse_u32(const char *opt, const char *s)
+{
+	unsigned long v;
+	char *end;
+
+	errno = 0;
+	v = strtoul(s, &end, 0);
+	if (errno || end == s || *end || v > UINT32_MAX)
+		errx(EXIT_FAILURE, "invalid %s '%s'", opt, s);
+	return v;
 }
 
 static void usage(FILE *f, const char *prog)
@@ -96,6 +220,10 @@ static void usage(FILE *f, const char *prog)
 		"\n"
 		"Serve a CnuasGPU device on the vfio-user socket SOCKET.\n"
 		"\n"
+		"  -i, --gpu-id N           value of GPU_ID (default: 0)\n"
+		"      --sm-count N         value of SM_COUNT (default: 16)\n"
+		"      --lanes-per-sm N     value of LANES_PER_SM (default: 32)\n"
+		"      --tensor-size N      value of TENSOR_SIZE (default: 16)\n"
 		"  -v, --verbose            log debug messages\n"
 		"  -h, --help               show this help\n",
 		prog);
@@ -103,19 +231,40 @@ static void usage(FILE *f, const char *prog)
 
 int main(int argc, char *argv[])
 {
+	enum { OPT_SM_COUNT = 256, OPT_LANES_PER_SM, OPT_TENSOR_SIZE };
 	static const struct option opts[] = {
+		{ "gpu-id", required_argument, NULL, 'i' },
+		{ "sm-count", required_argument, NULL, OPT_SM_COUNT },
+		{ "lanes-per-sm", required_argument, NULL, OPT_LANES_PER_SM },
+		{ "tensor-size", required_argument, NULL, OPT_TENSOR_SIZE },
 		{ "verbose", no_argument, NULL, 'v' },
 		{ "help", no_argument, NULL, 'h' },
 		{ NULL, 0, NULL, 0 },
 	};
-	struct cnuasgpu g = { 0 };
+	struct cnuasgpu g = {
+		.sm_count = 16,
+		.lanes_per_sm = 32,
+		.tensor_size = 16,
+	};
 	struct sigaction sa = { .sa_handler = on_signal };
 	bool attached = false;
 	int level = LOG_INFO;
 	int opt;
 
-	while ((opt = getopt_long(argc, argv, "vh", opts, NULL)) != -1) {
+	while ((opt = getopt_long(argc, argv, "i:vh", opts, NULL)) != -1) {
 		switch (opt) {
+		case 'i':
+			g.gpu_id = parse_u32("GPU ID", optarg);
+			break;
+		case OPT_SM_COUNT:
+			g.sm_count = parse_u32("SM count", optarg);
+			break;
+		case OPT_LANES_PER_SM:
+			g.lanes_per_sm = parse_u32("lanes per SM", optarg);
+			break;
+		case OPT_TENSOR_SIZE:
+			g.tensor_size = parse_u32("tensor size", optarg);
+			break;
 		case 'v':
 			level = LOG_DEBUG;
 			break;
@@ -146,7 +295,8 @@ int main(int argc, char *argv[])
 	if (vfu_realize_ctx(g.vfu) < 0)
 		err(EXIT_FAILURE, "vfu_realize_ctx");
 
-	vfu_log(g.vfu, LOG_INFO, "listening on %s", argv[optind]);
+	vfu_log(g.vfu, LOG_INFO, "listening on %s, GPU %u", argv[optind],
+		g.gpu_id);
 
 	while (!stop) {
 		struct pollfd pfd;
