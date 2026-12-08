@@ -165,6 +165,10 @@ v1. Driver design leaves room for it (separate VMA class).
 | BAR0 | 64 KB | MMIO control registers (identity, geometry, IRQ status and mask, CnuasLink TX/RX and doorbell) |
 | BAR1 | 16 MiB to 1 TiB | Device memory window, 64-bit prefetchable, configurable |
 
+The vfio-user device server in `vfio-user/` exposes the device memory window
+at BAR2 instead, because libvfio-user only accepts 64-bit BARs at even
+indices. The driver uses BAR1 when it is implemented and BAR2 otherwise.
+
 Per-context doorbell pages in a separate BAR are a target-design item and are
 not implemented.
 

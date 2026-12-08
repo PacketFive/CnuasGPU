@@ -1224,6 +1224,7 @@ out:
 static int cnuasgpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
 	struct cnuasgpu_device *hd;
+	int devmem_bar;
 	int rc;
 	int minor;
 
@@ -1268,9 +1269,15 @@ static int cnuasgpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		goto err_put;
 	}
 
-	hd->bar1_phys = pci_resource_start(pdev, 1);
-	hd->bar1_size = pci_resource_len(pdev, 1);
-	hd->bar1 = pci_iomap(pdev, 1, 0);
+	/*
+	 * Device memory is BAR1 on the QEMU model. The vfio-user server can
+	 * only place a 64-bit BAR at an even index, so it uses BAR2 and leaves
+	 * BAR1 unimplemented.
+	 */
+	devmem_bar = pci_resource_len(pdev, 1) ? 1 : 2;
+	hd->bar1_phys = pci_resource_start(pdev, devmem_bar);
+	hd->bar1_size = pci_resource_len(pdev, devmem_bar);
+	hd->bar1 = pci_iomap(pdev, devmem_bar, 0);
 	if (!hd->bar1) {
 		rc = -EIO;
 		goto err_put;
