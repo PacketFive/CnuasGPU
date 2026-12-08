@@ -90,6 +90,28 @@ static void log_cb(vfu_ctx_t *vfu, int level, const char *msg)
 		level <= LOG_ERR ? "error: " : "", msg);
 }
 
+static void gpu_update_irq(struct cnuasgpu *g)
+{
+	if (!(g->irq_status & g->irq_mask))
+		return;
+	/* ENOENT: the guest has not enabled INTx or MSI yet */
+	if (vfu_irq_trigger(g->vfu, 0) < 0 && errno != ENOENT)
+		vfu_log(g->vfu, LOG_ERR, "IRQ trigger failed: %m");
+}
+
+/*
+ * vfio INTx is masked after each trigger and unmasked on guest EOI. Raise it
+ * again on unmask while a source is still pending, as a level line would.
+ */
+static void irq_state_cb(vfu_ctx_t *vfu, uint32_t start, uint32_t count,
+			 bool mask)
+{
+	(void)start;
+	(void)count;
+	if (!mask)
+		gpu_update_irq(vfu_get_private(vfu));
+}
+
 /* Pointer into device memory, or NULL if [off, off + len) is outside it */
 static uint8_t *devmem_ptr(struct cnuasgpu *g, uint64_t off, uint64_t len)
 {
@@ -137,9 +159,11 @@ static void bar0_write(struct cnuasgpu *g, loff_t offset, uint32_t value)
 	switch (offset) {
 	case REG_IRQ_STATUS:
 		g->irq_status &= ~value;
+		gpu_update_irq(g);
 		break;
 	case REG_IRQ_MASK:
 		g->irq_mask = value;
+		gpu_update_irq(g);
 		break;
 	default:
 		vfu_log(g->vfu, LOG_DEBUG, "write to unknown register 0x%llx",
@@ -222,6 +246,10 @@ static void setup_devmem(struct cnuasgpu *g)
 static void setup_pci(struct cnuasgpu *g)
 {
 	vfu_pci_config_space_t *cfg;
+	struct msicap msi = {
+		.hdr.id = PCI_CAP_ID_MSI,
+		.mc.c64 = 1,
+	};
 	struct pxcap px = {
 		.hdr.id = PCI_CAP_ID_EXP,
 		.pxcaps.ver = 2,
@@ -246,7 +274,10 @@ static void setup_pci(struct cnuasgpu *g)
 
 	cfg = vfu_pci_get_config_space(g->vfu);
 	cfg->hdr.rid = CNUASGPU_REVISION;
+	cfg->hdr.intr.ipin = 1;
 
+	if (vfu_pci_add_capability(g->vfu, 0, 0, &msi) < 0)
+		err(EXIT_FAILURE, "add MSI capability");
 	pos = vfu_pci_add_capability(g->vfu, 0, 0, &px);
 	if (pos < 0)
 		err(EXIT_FAILURE, "add PCIe capability");
@@ -274,6 +305,13 @@ static void setup_pci(struct cnuasgpu *g)
 			     VFU_REGION_FLAG_64_BITS | VFU_REGION_FLAG_PREFETCH,
 			     &devmem_mmap, 1, g->devmem_fd, 0) < 0)
 		err(EXIT_FAILURE, "set up BAR2");
+
+	if (vfu_setup_device_nr_irqs(g->vfu, VFU_DEV_INTX_IRQ, 1) < 0 ||
+	    vfu_setup_device_nr_irqs(g->vfu, VFU_DEV_MSI_IRQ, 1) < 0)
+		err(EXIT_FAILURE, "set up IRQs");
+	if (vfu_setup_irq_state_callback(g->vfu, VFU_DEV_INTX_IRQ,
+					 irq_state_cb) < 0)
+		err(EXIT_FAILURE, "set up INTx state callback");
 
 	if (vfu_setup_device_reset_cb(g->vfu, reset_cb) < 0)
 		err(EXIT_FAILURE, "set up reset callback");
