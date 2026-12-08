@@ -21,6 +21,8 @@ for the architecture spec.
 | `peermem/` | `cnuas-peermem`: export device memory as a dma-buf and register it with an RDMA provider. See [`peermem/README.md`](peermem/README.md) |
 | `scripts/` | `run-smoke-vm.sh` and `run-hostdev-vm.sh`, which run the device-dependent smoke tests in a throwaway guest |
 | `tools/cnuassmi/` | `nvidia-smi`-equivalent CLI |
+| `vfio-user/` | `cnuasgpu-vfu`: the device as a standalone vfio-user server for unmodified QEMU (see [`vfio-user/README.md`](vfio-user/README.md)) |
+| `third_party/libvfio-user` | Submodule: [nutanix/libvfio-user](https://github.com/nutanix/libvfio-user), used by `vfio-user/` |
 | `docs/` | Design document |
 
 ## Component guides and examples
@@ -49,6 +51,10 @@ make -C driver KDIR=/lib/modules/$(uname -r)/build
 # Build libs + tools
 make -C lib
 make -C tools/cnuassmi
+
+# vfio-user device server (cnuasgpu-vfu)
+git submodule update --init third_party/libvfio-user
+make -C vfio-user
 ```
 
 ## Run

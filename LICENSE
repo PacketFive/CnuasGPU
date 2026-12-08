@@ -17,10 +17,16 @@ convenience only.
   Userspace components.
   SPDX-License-Identifier: GPL-2.0-or-later OR MIT
 
+* vfio-user/ - cnuasgpu-vfu vfio-user device server and its test.
+  SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+
+* third_party/libvfio-user/ - git submodule pointing to
+  nutanix/libvfio-user (BSD-3-Clause).
+
 * qemu/ — git submodule pointing to PacketFive/qemu. QEMU itself is licensed
   under GPL-2.0-or-later; see qemu/COPYING and qemu/LICENSE for full terms.
 
-* docs/ — Project documentation.
+* docs/, vfio-user/README.md — Project documentation.
   SPDX-License-Identifier: CC-BY-4.0
 
 The full text of GPL-2.0-or-later, MIT, and CC-BY-4.0 is reproduced in
