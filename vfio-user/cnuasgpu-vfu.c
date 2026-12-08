@@ -22,7 +22,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/uio.h>
+#include <sys/un.h>
 #include <syslog.h>
 #include <unistd.h>
 
@@ -39,7 +41,8 @@
 #define CNUASGPU_DEVMEM_DEFAULT		(256ULL << 20)
 #define CNUASGPU_DEVMEM_MIN		(16ULL << 20)
 #define CNUASGPU_DEVMEM_MAX		(1ULL << 40)
-#define CNUASGPU_POLL_MS		1000
+#define CNUASGPU_LINK_MAX_FRAME		(64 * 1024)
+#define CNUASGPU_POLL_MS		1000	/* also the link reconnect interval */
 
 #define REG_VENDOR_ID			0x000
 #define REG_DEVICE_ID			0x004
@@ -53,6 +56,15 @@
 #define REG_DEVMEM_SIZE_HI		0x024
 #define REG_IRQ_STATUS			0x100
 #define REG_IRQ_MASK			0x104
+#define REG_LINK_STATUS			0x200
+#define REG_LINK_TX_OFFSET_LO		0x204
+#define REG_LINK_TX_OFFSET_HI		0x208
+#define REG_LINK_TX_LEN			0x20c
+#define REG_LINK_TX_DOORBELL		0x210
+
+#define IRQ_LINK_TX_DONE		(1u << 0)
+
+#define LINK_STATUS_UP			(1u << 0)
 
 /* PCIe link: 32 GT/s (Gen5), x16 */
 #define CNUASGPU_LINK_SPEED		5
@@ -61,6 +73,8 @@
 
 struct cnuasgpu {
 	vfu_ctx_t *vfu;
+	const char *link_path;
+	int sock;
 
 	uint32_t gpu_id;
 	uint32_t sm_count;
@@ -73,6 +87,10 @@ struct cnuasgpu {
 
 	uint32_t irq_status;
 	uint32_t irq_mask;
+
+	uint32_t tx_off_lo;
+	uint32_t tx_off_hi;
+	uint32_t tx_len;
 };
 
 static volatile sig_atomic_t stop;
@@ -120,6 +138,72 @@ static uint8_t *devmem_ptr(struct cnuasgpu *g, uint64_t off, uint64_t len)
 	return g->devmem + off;
 }
 
+static void link_disconnect(struct cnuasgpu *g)
+{
+	if (g->sock >= 0) {
+		close(g->sock);
+		g->sock = -1;
+	}
+}
+
+static void link_connect(struct cnuasgpu *g)
+{
+	struct sockaddr_un addr = { .sun_family = AF_UNIX };
+	int fd;
+
+	if (!g->link_path || g->sock >= 0)
+		return;
+	if (strlen(g->link_path) >= sizeof(addr.sun_path)) {
+		vfu_log(g->vfu, LOG_ERR, "CnuasLink socket path is too long");
+		g->link_path = NULL;
+		return;
+	}
+
+	fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	if (fd < 0) {
+		vfu_log(g->vfu, LOG_ERR, "socket: %m");
+		return;
+	}
+	strcpy(addr.sun_path, g->link_path);
+	if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+		close(fd);
+		return;
+	}
+
+	g->sock = fd;
+	vfu_log(g->vfu, LOG_INFO, "connected to CnuasLink %s", g->link_path);
+}
+
+/* As in the QEMU model, a doorbell with the link down does nothing */
+static void link_transmit(struct cnuasgpu *g)
+{
+	uint64_t off = (uint64_t)g->tx_off_hi << 32 | g->tx_off_lo;
+	uint8_t *src;
+
+	if (g->sock < 0)
+		return;
+	if (!g->tx_len || g->tx_len > CNUASGPU_LINK_MAX_FRAME) {
+		vfu_log(g->vfu, LOG_ERR, "invalid TX length %u", g->tx_len);
+		return;
+	}
+	src = devmem_ptr(g, off, g->tx_len);
+	if (!src) {
+		vfu_log(g->vfu, LOG_ERR,
+			"TX offset 0x%" PRIx64 " + %u exceeds device memory",
+			off, g->tx_len);
+		return;
+	}
+
+	if (send(g->sock, src, g->tx_len, MSG_NOSIGNAL) < 0) {
+		vfu_log(g->vfu, LOG_ERR, "TX failed: %m");
+		link_disconnect(g);
+		return;
+	}
+
+	g->irq_status |= IRQ_LINK_TX_DONE;
+	gpu_update_irq(g);
+}
+
 static uint32_t bar0_read(struct cnuasgpu *g, loff_t offset)
 {
 	switch (offset) {
@@ -147,6 +231,14 @@ static uint32_t bar0_read(struct cnuasgpu *g, loff_t offset)
 		return g->irq_status;
 	case REG_IRQ_MASK:
 		return g->irq_mask;
+	case REG_LINK_STATUS:
+		return g->sock >= 0 ? LINK_STATUS_UP : 0;
+	case REG_LINK_TX_OFFSET_LO:
+		return g->tx_off_lo;
+	case REG_LINK_TX_OFFSET_HI:
+		return g->tx_off_hi;
+	case REG_LINK_TX_LEN:
+		return g->tx_len;
 	default:
 		vfu_log(g->vfu, LOG_DEBUG, "read from unknown register 0x%llx",
 			(unsigned long long)offset);
@@ -164,6 +256,19 @@ static void bar0_write(struct cnuasgpu *g, loff_t offset, uint32_t value)
 	case REG_IRQ_MASK:
 		g->irq_mask = value;
 		gpu_update_irq(g);
+		break;
+	case REG_LINK_TX_OFFSET_LO:
+		g->tx_off_lo = value;
+		break;
+	case REG_LINK_TX_OFFSET_HI:
+		g->tx_off_hi = value;
+		break;
+	case REG_LINK_TX_LEN:
+		g->tx_len = value;
+		break;
+	case REG_LINK_TX_DOORBELL:
+		if (value)
+			link_transmit(g);
 		break;
 	default:
 		vfu_log(g->vfu, LOG_DEBUG, "write to unknown register 0x%llx",
@@ -221,6 +326,9 @@ static void gpu_reset_regs(struct cnuasgpu *g)
 {
 	g->irq_status = 0;
 	g->irq_mask = 0;
+	g->tx_off_lo = 0;
+	g->tx_off_hi = 0;
+	g->tx_len = 0;
 }
 
 static int reset_cb(vfu_ctx_t *vfu, vfu_reset_type_t type)
@@ -372,6 +480,7 @@ static void usage(FILE *f, const char *prog)
 		"\n"
 		"Serve a CnuasGPU device on the vfio-user socket SOCKET.\n"
 		"\n"
+		"  -l, --link PATH          connect to the CnuasLink socket PATH\n"
 		"  -d, --devmem-size SIZE   device memory (BAR2) size, a power of two\n"
 		"                           from 16M to 1T (default: 256M)\n"
 		"  -i, --gpu-id N           value of GPU_ID (default: 0)\n"
@@ -387,6 +496,7 @@ int main(int argc, char *argv[])
 {
 	enum { OPT_SM_COUNT = 256, OPT_LANES_PER_SM, OPT_TENSOR_SIZE };
 	static const struct option opts[] = {
+		{ "link", required_argument, NULL, 'l' },
 		{ "devmem-size", required_argument, NULL, 'd' },
 		{ "gpu-id", required_argument, NULL, 'i' },
 		{ "sm-count", required_argument, NULL, OPT_SM_COUNT },
@@ -397,6 +507,7 @@ int main(int argc, char *argv[])
 		{ NULL, 0, NULL, 0 },
 	};
 	struct cnuasgpu g = {
+		.sock = -1,
 		.devmem_fd = -1,
 		.devmem_size = CNUASGPU_DEVMEM_DEFAULT,
 		.sm_count = 16,
@@ -408,8 +519,11 @@ int main(int argc, char *argv[])
 	int level = LOG_INFO;
 	int opt;
 
-	while ((opt = getopt_long(argc, argv, "d:i:vh", opts, NULL)) != -1) {
+	while ((opt = getopt_long(argc, argv, "l:d:i:vh", opts, NULL)) != -1) {
 		switch (opt) {
+		case 'l':
+			g.link_path = optarg;
+			break;
 		case 'd':
 			g.devmem_size = parse_size(optarg);
 			break;
@@ -465,6 +579,7 @@ int main(int argc, char *argv[])
 	vfu_log(g.vfu, LOG_INFO, "listening on %s, GPU %u, %" PRIu64
 		" MiB device memory", argv[optind], g.gpu_id,
 		g.devmem_size >> 20);
+	link_connect(&g);
 
 	while (!stop) {
 		struct pollfd pfd;
@@ -498,9 +613,12 @@ int main(int argc, char *argv[])
 				}
 			}
 		}
+		link_connect(&g);
 	}
 
 	vfu_destroy_ctx(g.vfu);
+	if (g.sock >= 0)
+		close(g.sock);
 	munmap(g.devmem, g.devmem_size);
 	close(g.devmem_fd);
 	return EXIT_SUCCESS;
