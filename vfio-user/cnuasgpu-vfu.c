@@ -9,9 +9,11 @@
  */
 
 #define _GNU_SOURCE
+#include <ctype.h>
 #include <err.h>
 #include <errno.h>
 #include <getopt.h>
+#include <inttypes.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -19,6 +21,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/uio.h>
 #include <syslog.h>
 #include <unistd.h>
 
@@ -32,6 +36,9 @@
 #define CNUASGPU_FW_VERSION		0x00010000	/* 0.1.0 */
 
 #define CNUASGPU_BAR0_SIZE		(64 * 1024)
+#define CNUASGPU_DEVMEM_DEFAULT		(256ULL << 20)
+#define CNUASGPU_DEVMEM_MIN		(16ULL << 20)
+#define CNUASGPU_DEVMEM_MAX		(1ULL << 40)
 #define CNUASGPU_POLL_MS		1000
 
 #define REG_VENDOR_ID			0x000
@@ -42,6 +49,8 @@
 #define REG_SM_COUNT			0x014
 #define REG_LANES_PER_SM		0x018
 #define REG_TENSOR_SIZE			0x01c
+#define REG_DEVMEM_SIZE_LO		0x020
+#define REG_DEVMEM_SIZE_HI		0x024
 #define REG_IRQ_STATUS			0x100
 #define REG_IRQ_MASK			0x104
 
@@ -57,6 +66,10 @@ struct cnuasgpu {
 	uint32_t sm_count;
 	uint32_t lanes_per_sm;
 	uint32_t tensor_size;
+
+	int devmem_fd;
+	uint8_t *devmem;
+	uint64_t devmem_size;
 
 	uint32_t irq_status;
 	uint32_t irq_mask;
@@ -75,6 +88,14 @@ static void log_cb(vfu_ctx_t *vfu, int level, const char *msg)
 	(void)vfu;
 	fprintf(stderr, "cnuasgpu-vfu: %s%s\n",
 		level <= LOG_ERR ? "error: " : "", msg);
+}
+
+/* Pointer into device memory, or NULL if [off, off + len) is outside it */
+static uint8_t *devmem_ptr(struct cnuasgpu *g, uint64_t off, uint64_t len)
+{
+	if (off > g->devmem_size || len > g->devmem_size - off)
+		return NULL;
+	return g->devmem + off;
 }
 
 static uint32_t bar0_read(struct cnuasgpu *g, loff_t offset)
@@ -96,6 +117,10 @@ static uint32_t bar0_read(struct cnuasgpu *g, loff_t offset)
 		return g->lanes_per_sm;
 	case REG_TENSOR_SIZE:
 		return g->tensor_size;
+	case REG_DEVMEM_SIZE_LO:
+		return (uint32_t)g->devmem_size;
+	case REG_DEVMEM_SIZE_HI:
+		return (uint32_t)(g->devmem_size >> 32);
 	case REG_IRQ_STATUS:
 		return g->irq_status;
 	case REG_IRQ_MASK:
@@ -146,6 +171,28 @@ static ssize_t bar0_access(vfu_ctx_t *vfu, char *buf, size_t count,
 	return count;
 }
 
+/*
+ * The client normally maps device memory directly from the shared memfd.
+ * This callback serves the accesses it does not map, for example from a
+ * client without mmap support.
+ */
+static ssize_t devmem_access(vfu_ctx_t *vfu, char *buf, size_t count,
+			     loff_t offset, bool is_write)
+{
+	struct cnuasgpu *g = vfu_get_private(vfu);
+	uint8_t *p = devmem_ptr(g, offset, count);
+
+	if (!p) {
+		errno = EINVAL;
+		return -1;
+	}
+	if (is_write)
+		memcpy(p, buf, count);
+	else
+		memcpy(buf, p, count);
+	return count;
+}
+
 static void gpu_reset_regs(struct cnuasgpu *g)
 {
 	g->irq_status = 0;
@@ -159,12 +206,29 @@ static int reset_cb(vfu_ctx_t *vfu, vfu_reset_type_t type)
 	return 0;
 }
 
+static void setup_devmem(struct cnuasgpu *g)
+{
+	g->devmem_fd = memfd_create("cnuasgpu-devmem", MFD_CLOEXEC);
+	if (g->devmem_fd < 0)
+		err(EXIT_FAILURE, "memfd_create");
+	if (ftruncate(g->devmem_fd, g->devmem_size) < 0)
+		err(EXIT_FAILURE, "size device memory");
+	g->devmem = mmap(NULL, g->devmem_size, PROT_READ | PROT_WRITE,
+			 MAP_SHARED, g->devmem_fd, 0);
+	if (g->devmem == MAP_FAILED)
+		err(EXIT_FAILURE, "map device memory");
+}
+
 static void setup_pci(struct cnuasgpu *g)
 {
 	vfu_pci_config_space_t *cfg;
 	struct pxcap px = {
 		.hdr.id = PCI_CAP_ID_EXP,
 		.pxcaps.ver = 2,
+	};
+	struct iovec devmem_mmap = {
+		.iov_base = 0,
+		.iov_len = g->devmem_size,
 	};
 	uint32_t lnkcap = CNUASGPU_LINK_SPEED | CNUASGPU_LINK_WIDTH << 4;
 	uint16_t lnksta = CNUASGPU_LINK_SPEED | CNUASGPU_LINK_WIDTH << 4;
@@ -197,6 +261,20 @@ static void setup_pci(struct cnuasgpu *g)
 			     NULL, 0, -1, 0) < 0)
 		err(EXIT_FAILURE, "set up BAR0");
 
+	/*
+	 * Device memory needs a 64-bit BAR: firmware cannot place large or
+	 * multiple 32-bit BARs in the PCI hole below 4 GiB. The QEMU model
+	 * uses a 64-bit BAR1, but libvfio-user only accepts 64-bit BARs at
+	 * even indices, so this server exposes device memory at BAR2 (BAR2
+	 * and BAR3). The driver uses BAR2 when BAR1 is not implemented.
+	 */
+	if (vfu_setup_region(g->vfu, VFU_PCI_DEV_BAR2_REGION_IDX,
+			     g->devmem_size, devmem_access,
+			     VFU_REGION_FLAG_RW | VFU_REGION_FLAG_MEM |
+			     VFU_REGION_FLAG_64_BITS | VFU_REGION_FLAG_PREFETCH,
+			     &devmem_mmap, 1, g->devmem_fd, 0) < 0)
+		err(EXIT_FAILURE, "set up BAR2");
+
 	if (vfu_setup_device_reset_cb(g->vfu, reset_cb) < 0)
 		err(EXIT_FAILURE, "set up reset callback");
 }
@@ -213,6 +291,42 @@ static uint32_t parse_u32(const char *opt, const char *s)
 	return v;
 }
 
+/* Size with an optional K, M, G or T suffix (binary units) */
+static uint64_t parse_size(const char *s)
+{
+	unsigned long long v;
+	unsigned int shift = 0;
+	char *end;
+
+	errno = 0;
+	v = strtoull(s, &end, 0);
+	if (errno || end == s)
+		goto bad;
+	switch (toupper((unsigned char)*end)) {
+	case 'K':
+		shift = 10;
+		break;
+	case 'M':
+		shift = 20;
+		break;
+	case 'G':
+		shift = 30;
+		break;
+	case 'T':
+		shift = 40;
+		break;
+	case '\0':
+		break;
+	default:
+		goto bad;
+	}
+	if (shift && (end[1] != '\0' || v > UINT64_MAX >> shift))
+		goto bad;
+	return (uint64_t)v << shift;
+bad:
+	errx(EXIT_FAILURE, "invalid size '%s'", s);
+}
+
 static void usage(FILE *f, const char *prog)
 {
 	fprintf(f,
@@ -220,6 +334,8 @@ static void usage(FILE *f, const char *prog)
 		"\n"
 		"Serve a CnuasGPU device on the vfio-user socket SOCKET.\n"
 		"\n"
+		"  -d, --devmem-size SIZE   device memory (BAR2) size, a power of two\n"
+		"                           from 16M to 1T (default: 256M)\n"
 		"  -i, --gpu-id N           value of GPU_ID (default: 0)\n"
 		"      --sm-count N         value of SM_COUNT (default: 16)\n"
 		"      --lanes-per-sm N     value of LANES_PER_SM (default: 32)\n"
@@ -233,6 +349,7 @@ int main(int argc, char *argv[])
 {
 	enum { OPT_SM_COUNT = 256, OPT_LANES_PER_SM, OPT_TENSOR_SIZE };
 	static const struct option opts[] = {
+		{ "devmem-size", required_argument, NULL, 'd' },
 		{ "gpu-id", required_argument, NULL, 'i' },
 		{ "sm-count", required_argument, NULL, OPT_SM_COUNT },
 		{ "lanes-per-sm", required_argument, NULL, OPT_LANES_PER_SM },
@@ -242,6 +359,8 @@ int main(int argc, char *argv[])
 		{ NULL, 0, NULL, 0 },
 	};
 	struct cnuasgpu g = {
+		.devmem_fd = -1,
+		.devmem_size = CNUASGPU_DEVMEM_DEFAULT,
 		.sm_count = 16,
 		.lanes_per_sm = 32,
 		.tensor_size = 16,
@@ -251,8 +370,11 @@ int main(int argc, char *argv[])
 	int level = LOG_INFO;
 	int opt;
 
-	while ((opt = getopt_long(argc, argv, "i:vh", opts, NULL)) != -1) {
+	while ((opt = getopt_long(argc, argv, "d:i:vh", opts, NULL)) != -1) {
 		switch (opt) {
+		case 'd':
+			g.devmem_size = parse_size(optarg);
+			break;
 		case 'i':
 			g.gpu_id = parse_u32("GPU ID", optarg);
 			break;
@@ -280,10 +402,17 @@ int main(int argc, char *argv[])
 		usage(stderr, argv[0]);
 		return EXIT_FAILURE;
 	}
+	if (g.devmem_size < CNUASGPU_DEVMEM_MIN ||
+	    g.devmem_size > CNUASGPU_DEVMEM_MAX ||
+	    (g.devmem_size & (g.devmem_size - 1)))
+		errx(EXIT_FAILURE,
+		     "device memory size must be a power of two from 16M to 1T");
 
 	sigaction(SIGINT, &sa, NULL);
 	sigaction(SIGTERM, &sa, NULL);
 	signal(SIGPIPE, SIG_IGN);
+
+	setup_devmem(&g);
 
 	g.vfu = vfu_create_ctx(VFU_TRANS_SOCK, argv[optind],
 			       LIBVFIO_USER_FLAG_ATTACH_NB, &g,
@@ -295,8 +424,9 @@ int main(int argc, char *argv[])
 	if (vfu_realize_ctx(g.vfu) < 0)
 		err(EXIT_FAILURE, "vfu_realize_ctx");
 
-	vfu_log(g.vfu, LOG_INFO, "listening on %s, GPU %u", argv[optind],
-		g.gpu_id);
+	vfu_log(g.vfu, LOG_INFO, "listening on %s, GPU %u, %" PRIu64
+		" MiB device memory", argv[optind], g.gpu_id,
+		g.devmem_size >> 20);
 
 	while (!stop) {
 		struct pollfd pfd;
@@ -333,5 +463,7 @@ int main(int argc, char *argv[])
 	}
 
 	vfu_destroy_ctx(g.vfu);
+	munmap(g.devmem, g.devmem_size);
+	close(g.devmem_fd);
 	return EXIT_SUCCESS;
 }
