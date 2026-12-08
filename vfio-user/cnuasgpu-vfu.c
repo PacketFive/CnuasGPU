@@ -61,10 +61,17 @@
 #define REG_LINK_TX_OFFSET_HI		0x208
 #define REG_LINK_TX_LEN			0x20c
 #define REG_LINK_TX_DOORBELL		0x210
+#define REG_LINK_RX_OFFSET_LO		0x214
+#define REG_LINK_RX_OFFSET_HI		0x218
+#define REG_LINK_RX_BUF_SIZE		0x21c
+#define REG_LINK_RX_LEN			0x220
+#define REG_LINK_RX_CONSUME		0x224
 
 #define IRQ_LINK_TX_DONE		(1u << 0)
+#define IRQ_LINK_RX_AVAIL		(1u << 1)
 
 #define LINK_STATUS_UP			(1u << 0)
+#define LINK_STATUS_RX_READY		(1u << 1)
 
 /* PCIe link: 32 GT/s (Gen5), x16 */
 #define CNUASGPU_LINK_SPEED		5
@@ -91,6 +98,11 @@ struct cnuasgpu {
 	uint32_t tx_off_lo;
 	uint32_t tx_off_hi;
 	uint32_t tx_len;
+	uint32_t rx_off_lo;
+	uint32_t rx_off_hi;
+	uint32_t rx_buf_size;
+	uint32_t rx_len;
+	bool rx_ready;
 };
 
 static volatile sig_atomic_t stop;
@@ -144,6 +156,8 @@ static void link_disconnect(struct cnuasgpu *g)
 		close(g->sock);
 		g->sock = -1;
 	}
+	g->rx_ready = false;
+	g->rx_len = 0;
 }
 
 static void link_connect(struct cnuasgpu *g)
@@ -204,6 +218,54 @@ static void link_transmit(struct cnuasgpu *g)
 	gpu_update_irq(g);
 }
 
+static void link_receive(struct cnuasgpu *g)
+{
+	uint8_t frame[CNUASGPU_LINK_MAX_FRAME];
+	uint64_t off;
+	uint8_t *dst;
+	ssize_t len;
+
+	if (g->sock < 0 || g->rx_ready)
+		return;
+
+	/* MSG_TRUNC returns the real length so oversized frames are seen */
+	len = recv(g->sock, frame, sizeof(frame), MSG_DONTWAIT | MSG_TRUNC);
+	if (len == 0) {
+		vfu_log(g->vfu, LOG_INFO, "CnuasLink peer closed the connection");
+		link_disconnect(g);
+		return;
+	}
+	if (len < 0) {
+		if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+			vfu_log(g->vfu, LOG_ERR, "RX failed: %m");
+			link_disconnect(g);
+		}
+		return;
+	}
+	if (!g->rx_buf_size || (size_t)len > g->rx_buf_size ||
+	    (size_t)len > sizeof(frame)) {
+		vfu_log(g->vfu, LOG_ERR,
+			"dropped %zd-byte RX frame, guest buffer is %u bytes",
+			len, g->rx_buf_size);
+		return;
+	}
+
+	off = (uint64_t)g->rx_off_hi << 32 | g->rx_off_lo;
+	dst = devmem_ptr(g, off, len);
+	if (!dst) {
+		vfu_log(g->vfu, LOG_ERR,
+			"RX offset 0x%" PRIx64 " + %zd exceeds device memory",
+			off, len);
+		return;
+	}
+	memcpy(dst, frame, len);
+
+	g->rx_len = len;
+	g->rx_ready = true;
+	g->irq_status |= IRQ_LINK_RX_AVAIL;
+	gpu_update_irq(g);
+}
+
 static uint32_t bar0_read(struct cnuasgpu *g, loff_t offset)
 {
 	switch (offset) {
@@ -232,13 +294,22 @@ static uint32_t bar0_read(struct cnuasgpu *g, loff_t offset)
 	case REG_IRQ_MASK:
 		return g->irq_mask;
 	case REG_LINK_STATUS:
-		return g->sock >= 0 ? LINK_STATUS_UP : 0;
+		return (g->sock >= 0 ? LINK_STATUS_UP : 0) |
+		       (g->rx_ready ? LINK_STATUS_RX_READY : 0);
 	case REG_LINK_TX_OFFSET_LO:
 		return g->tx_off_lo;
 	case REG_LINK_TX_OFFSET_HI:
 		return g->tx_off_hi;
 	case REG_LINK_TX_LEN:
 		return g->tx_len;
+	case REG_LINK_RX_OFFSET_LO:
+		return g->rx_off_lo;
+	case REG_LINK_RX_OFFSET_HI:
+		return g->rx_off_hi;
+	case REG_LINK_RX_BUF_SIZE:
+		return g->rx_buf_size;
+	case REG_LINK_RX_LEN:
+		return g->rx_len;
 	default:
 		vfu_log(g->vfu, LOG_DEBUG, "read from unknown register 0x%llx",
 			(unsigned long long)offset);
@@ -269,6 +340,21 @@ static void bar0_write(struct cnuasgpu *g, loff_t offset, uint32_t value)
 	case REG_LINK_TX_DOORBELL:
 		if (value)
 			link_transmit(g);
+		break;
+	case REG_LINK_RX_OFFSET_LO:
+		g->rx_off_lo = value;
+		break;
+	case REG_LINK_RX_OFFSET_HI:
+		g->rx_off_hi = value;
+		break;
+	case REG_LINK_RX_BUF_SIZE:
+		g->rx_buf_size = value;
+		break;
+	case REG_LINK_RX_CONSUME:
+		if (value) {
+			g->rx_ready = false;
+			g->rx_len = 0;
+		}
 		break;
 	default:
 		vfu_log(g->vfu, LOG_DEBUG, "write to unknown register 0x%llx",
@@ -329,6 +415,11 @@ static void gpu_reset_regs(struct cnuasgpu *g)
 	g->tx_off_lo = 0;
 	g->tx_off_hi = 0;
 	g->tx_len = 0;
+	g->rx_off_lo = 0;
+	g->rx_off_hi = 0;
+	g->rx_buf_size = 0;
+	g->rx_len = 0;
+	g->rx_ready = false;
 }
 
 static int reset_cb(vfu_ctx_t *vfu, vfu_reset_type_t type)
@@ -582,7 +673,8 @@ int main(int argc, char *argv[])
 	link_connect(&g);
 
 	while (!stop) {
-		struct pollfd pfd;
+		struct pollfd pfd[2];
+		int nfds = 1;
 
 		if (!attached) {
 			if (vfu_attach_ctx(g.vfu) == 0) {
@@ -593,16 +685,22 @@ int main(int argc, char *argv[])
 			}
 		}
 
-		pfd.fd = vfu_get_poll_fd(g.vfu);
-		pfd.events = POLLIN;
+		pfd[0].fd = vfu_get_poll_fd(g.vfu);
+		pfd[0].events = POLLIN;
+		/* One receive slot: leave frames queued until it is consumed */
+		if (attached && g.sock >= 0 && !g.rx_ready) {
+			pfd[1].fd = g.sock;
+			pfd[1].events = POLLIN;
+			nfds = 2;
+		}
 
-		if (poll(&pfd, 1, CNUASGPU_POLL_MS) < 0) {
+		if (poll(pfd, nfds, CNUASGPU_POLL_MS) < 0) {
 			if (errno == EINTR)
 				continue;
 			err(EXIT_FAILURE, "poll");
 		}
 
-		if (attached && pfd.revents) {
+		if (attached && pfd[0].revents) {
 			if (vfu_run_ctx(g.vfu) < 0) {
 				if (errno == ENOTCONN) {
 					vfu_log(g.vfu, LOG_INFO,
@@ -613,6 +711,8 @@ int main(int argc, char *argv[])
 				}
 			}
 		}
+		if (nfds == 2 && pfd[1].revents)
+			link_receive(&g);
 		link_connect(&g);
 	}
 
